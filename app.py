@@ -685,6 +685,61 @@ def parse_shipping_service_from_keterangan(ket: str) -> str:
     return layanan
 
 
+def normalize_courier_label(
+    kurir: str = "",
+    no_resi: str = "",
+    layanan: str = "",
+    ket: str = ""
+) -> str:
+    """Menyeragamkan nama ekspedisi/kurir (misal 'SPX' dan 'SPX Express') serta mendeteksi dari pola resi."""
+    raw = (kurir or "").strip()
+    low = raw.lower()
+    resi_low = (no_resi or "").strip().lower()
+    ket_low = (ket or "").strip().lower()
+
+    generic_names = {"", "hemat", "reguler", "regular", "sameday courier", "instant courier", "next day", "kargo"}
+    combined_hint = " ".join(p for p in ([low] if low not in generic_names else []) + [ket_low, resi_low]).strip()
+
+    if any(k in combined_hint for k in ["spx", "shopee xpress", "shopee express"]):
+        return "SPX Express"
+    if "gosend" in combined_hint or "go-send" in combined_hint or "gojek" in combined_hint:
+        return "GoSend"
+    if "grabexpress" in combined_hint or "grab-express" in combined_hint or re.search(r'\bgrab\b', combined_hint):
+        return "GrabExpress"
+    if "j&t" in combined_hint or "jnt" in combined_hint or "jet express" in combined_hint or re.match(r'^j[pnytx]\d{8,}', resi_low):
+        return "J&T Express"
+    if re.search(r'\bsicepat\b|\bsi\s*cepat\b', combined_hint) or resi_low.startswith(("socag", "00")):
+        return "SiCepat"
+    if re.search(r'\bjne\b', combined_hint) or resi_low.startswith(("jne", "tljr")):
+        return "JNE"
+    if "anteraja" in combined_hint or "anter aja" in combined_hint or resi_low.startswith("1000"):
+        return "Anteraja"
+    if "paxel" in combined_hint:
+        return "Paxel"
+    if "lalamove" in combined_hint:
+        return "Lalamove"
+    if "maxim" in combined_hint:
+        return "Maxim"
+    if "ninja" in combined_hint:
+        return "Ninja Xpress"
+    if "lion" in combined_hint:
+        return "Lion Parcel"
+    if re.search(r'\bpos\b|pos\s*indonesia|pos\s*kilat', combined_hint):
+        return "Pos Indonesia"
+    if "wahana" in combined_hint:
+        return "Wahana"
+
+    if raw and low not in generic_names:
+        return raw
+
+    lay_up = (layanan or "").upper().strip()
+    if lay_up in ("INSTANT", "SAMEDAY"):
+        return f"Kurir {lay_up.title()} (Shopee/Lainnya)"
+    if lay_up in ("HEMAT", "REGULER", "NEXT DAY", "KARGO"):
+        return "Shopee / Ekspedisi Lainnya"
+    return "Ekspedisi Lainnya"
+
+
 # =============================================================================
 # 3. HELPER: TELEGRAM BOT API INTERACTION
 # =============================================================================
@@ -2556,21 +2611,27 @@ class GoogleSheetsManager:
 
         return self._execute_with_retry(_briefing)
 
-    def get_evening_recap_text(self, target_date: Optional[str] = None) -> str:
+    def get_packing_recap_text(self, target_date: Optional[str] = None, is_closing: bool = False) -> str:
+        """
+        Menyusun rekap pengiriman harian lengkap untuk kebutuhan hitung ulang saat packing
+        maupun tutup buku sore: total pengiriman fisik, rincian per ekspedisi & layanan,
+        status cetak resi, dan total pcs per produk keluar.
+        """
         def _recap():
             nonlocal target_date
+            now_wita = datetime.now(timezone(timedelta(hours=8)))
             if not target_date:
-                target_date = datetime.now().strftime("%Y-%m-%d")
+                target_date = now_wita.strftime("%Y-%m-%d")
+
+            queue_items = self.get_print_queue_items(target_date=target_date, only_unprinted=False)
 
             try:
                 ws_mutasi = self.spreadsheet.worksheet(self.TAB_MUTASI)
                 mutasi_records = ws_mutasi.get_all_values()
             except gspread.exceptions.WorksheetNotFound:
-                return "Belum ada transaksi di Riwayat_Mutasi."
+                mutasi_records = []
 
-            total_keluar = 0
-            detail_keluar: Dict[str, Dict[str, Any]] = {}
-            total_transaksi = 0
+            courier_stats: Dict[str, Dict[str, Any]] = {}
             shipping_counts = {
                 "INSTANT": 0,
                 "SAMEDAY": 0,
@@ -2579,55 +2640,155 @@ class GoogleSheetsManager:
                 "HEMAT": 0,
                 "KARGO": 0
             }
+            printed_count = 0
+            unprinted_count = 0
+            queue_resi_set = set()
+
+            for q_it in queue_items:
+                no_resi = (q_it.get("no_resi") or "").strip()
+                if no_resi:
+                    queue_resi_set.add(no_resi.upper())
+                layanan = (q_it.get("layanan") or "REGULER").upper().strip()
+                if layanan not in shipping_counts:
+                    layanan = "REGULER"
+                shipping_counts[layanan] = shipping_counts.get(layanan, 0) + 1
+
+                is_printed = (q_it.get("status_cetak") == "TERCETAK")
+                if is_printed:
+                    printed_count += 1
+                else:
+                    unprinted_count += 1
+
+                courier = normalize_courier_label(
+                    kurir=q_it.get("kurir", ""),
+                    no_resi=no_resi,
+                    layanan=layanan
+                )
+                if courier not in courier_stats:
+                    courier_stats[courier] = {"total": 0, "printed": 0, "unprinted": 0, "services": {}}
+                c_entry = courier_stats[courier]
+                c_entry["total"] += 1
+                if is_printed:
+                    c_entry["printed"] += 1
+                else:
+                    c_entry["unprinted"] += 1
+                c_entry["services"][layanan] = c_entry["services"].get(layanan, 0) + 1
+
+            total_keluar_pcs = 0
+            total_transaksi_mutasi = 0
+            detail_keluar: Dict[str, Dict[str, Any]] = {}
+            manual_order_keys = set()
+            manual_courier_stats: Dict[str, int] = {}
 
             for row in mutasi_records[1:]:
-                if len(row) >= 6:
-                    row_tanggal = row[1].strip()
-                    if target_date in row_tanggal or row_tanggal.startswith(target_date):
-                        tipe = row[2].strip().upper()
-                        sku = row[3].strip().upper()
-                        nama = row[4].strip()
-                        try:
-                            qty = int(row[5])
-                        except ValueError:
-                            qty = 0
+                if len(row) < 6:
+                    continue
+                row_tanggal = row[1].strip()
+                if target_date not in row_tanggal and not row_tanggal.startswith(target_date):
+                    continue
+                tipe = row[2].strip().upper()
+                if tipe != "KELUAR":
+                    continue
 
-                        if tipe == "KELUAR":
-                            total_keluar += qty
-                            total_transaksi += 1
-                            if sku not in detail_keluar:
-                                detail_keluar[sku] = {"nama": nama, "qty": 0}
-                            detail_keluar[sku]["qty"] += qty
+                sku = row[3].strip().upper()
+                nama = row[4].strip()
+                try:
+                    qty = int(row[5])
+                except ValueError:
+                    qty = 0
 
-                            ket = row[8].strip() if len(row) > 8 else ""
-                            svc = parse_shipping_service_from_keterangan(ket)
-                            shipping_counts[svc] = shipping_counts.get(svc, 0) + 1
+                total_keluar_pcs += qty
+                total_transaksi_mutasi += 1
+                if sku not in detail_keluar:
+                    detail_keluar[sku] = {"nama": nama, "qty": 0}
+                detail_keluar[sku]["qty"] += qty
 
-            now_wita = datetime.now(timezone(timedelta(hours=8)))
-            tgl_display = now_wita.strftime("%d %B %Y")
+                ket = row[8].strip() if len(row) > 8 else ""
+                m_resi = re.search(r'Resi:\s*\[([^\]]+)\]', ket, re.IGNORECASE)
+                mut_resi = m_resi.group(1).strip().upper() if m_resi else ""
+                svc = parse_shipping_service_from_keterangan(ket)
 
-            msg_lines = [
-                "🏁 <b>OPERASIONAL GUDANG DITUTUP (18:00 WITA / 17:00 WIB)</b>",
-                "━━━━━━━━━━━━━━━━━━━━━━",
-                f"📅 <i>Rekapitulasi Harian: {tgl_display}</i>\n",
-                f"🔻 <b>TOTAL PAKET / BARANG KELUAR HARI INI: {total_keluar} pcs</b>",
-                f"📋 <b>Total Transaksi Resi / Order: {total_transaksi} kali</b>\n"
-            ]
+                # Orderan manual / tanpa resi di Antrian_Cetak tetap dihitung agar tidak terlewat saat hitung ulang
+                if not mut_resi or mut_resi not in queue_resi_set:
+                    order_key = mut_resi or f"{row[0].strip()[:16]}|{row[7].strip() if len(row) > 7 else ''}|{ket[:60]}"
+                    if order_key not in manual_order_keys:
+                        manual_order_keys.add(order_key)
+                        shipping_counts[svc] = shipping_counts.get(svc, 0) + 1
+                        m_kurir = re.search(r'Kurir:\s*([^\n|]+?)(?:\s+Resi:|\s*\||$)', ket, re.IGNORECASE)
+                        raw_kurir = m_kurir.group(1).strip() if m_kurir else ""
+                        if raw_kurir or mut_resi:
+                            c_label = normalize_courier_label(raw_kurir, no_resi=mut_resi, layanan=svc, ket=ket)
+                        else:
+                            c_label = "Order Teks / Manual (Tanpa Resi PDF)"
+                        manual_courier_stats[c_label] = manual_courier_stats.get(c_label, 0) + 1
+                        if c_label not in courier_stats:
+                            courier_stats[c_label] = {"total": 0, "printed": 0, "unprinted": 0, "services": {}}
+                        courier_stats[c_label]["total"] += 1
+                        courier_stats[c_label]["services"][svc] = courier_stats[c_label]["services"].get(svc, 0) + 1
+
+            total_resi_paket = len(queue_items)
+            total_manual_orders = len(manual_order_keys)
+            total_pengiriman = total_resi_paket + total_manual_orders
+
+            try:
+                tgl_obj = datetime.strptime(target_date, "%Y-%m-%d")
+                tgl_display = tgl_obj.strftime("%d %B %Y")
+            except ValueError:
+                tgl_display = now_wita.strftime("%d %B %Y")
+
+            if is_closing:
+                msg_lines = [
+                    "🏁 <b>OPERASIONAL GUDANG DITUTUP (18:00 WITA / 17:00 WIB)</b>",
+                    "━━━━━━━━━━━━━━━━━━━━━━",
+                    f"📅 <i>Rekapitulasi Harian: {tgl_display}</i>\n"
+                ]
+            else:
+                msg_lines = [
+                    "📦 <b>REKAP PENGIRIMAN &amp; HITUNG ULANG PACKING</b>",
+                    "━━━━━━━━━━━━━━━━━━━━━━",
+                    f"📅 <i>Tanggal: {tgl_display} • Update: {now_wita.strftime('%H:%M')} WITA</i>\n"
+                ]
+
+            paket_sub = f" ({total_resi_paket} resi + {total_manual_orders} order teks)" if total_manual_orders > 0 and total_resi_paket > 0 else ""
+            msg_lines.extend([
+                f"📮 <b>TOTAL PENGIRIMAN HARI INI: {total_pengiriman} paket</b>{paket_sub}",
+                f"📦 <b>Total Barang Keluar:</b> <b>{total_keluar_pcs} pcs</b> <i>({total_transaksi_mutasi} baris mutasi)</i>",
+            ])
+            if total_resi_paket > 0:
+                msg_lines.append(
+                    f"🖨️ <b>Status Resi:</b> ✅ Sudah Dicetak: <b>{printed_count}</b> | ⏳ Belum Dicetak: <b>{unprinted_count}</b>"
+                )
+            msg_lines.append("")
+
+            # Rincian Per Ekspedisi (Urut terbanyak)
+            if courier_stats:
+                msg_lines.append("🚛 <b>RINCIAN PER EKSPEDISI (HITUNG ULANG PICKUP):</b>")
+                sorted_couriers = sorted(courier_stats.items(), key=lambda x: x[1]["total"], reverse=True)
+                svc_order = ["INSTANT", "SAMEDAY", "NEXT DAY", "REGULER", "HEMAT", "KARGO"]
+                for c_name, c_info in sorted_couriers:
+                    svc_dict = c_info["services"]
+                    svc_parts = [f"{s.title()}: {svc_dict[s]}" for s in svc_order if svc_dict.get(s, 0) > 0]
+                    svc_str = f" <i>({', '.join(svc_parts)})</i>" if svc_parts else ""
+                    cetak_note = ""
+                    if c_info["unprinted"] > 0:
+                        cetak_note = f" — ⏳ {c_info['unprinted']} blm cetak"
+                    msg_lines.append(f"• <b>{c_name}:</b> <b>{c_info['total']} paket</b>{svc_str}{cetak_note}")
+                msg_lines.append("")
 
             # Rincian Layanan Pengiriman
             svc_lines = []
-            if shipping_counts.get("INSTANT", 0) > 0:
-                svc_lines.append(f"• ⚡ <b>Instant:</b> {shipping_counts['INSTANT']} paket")
-            if shipping_counts.get("SAMEDAY", 0) > 0:
-                svc_lines.append(f"• 🕒 <b>Sameday:</b> {shipping_counts['SAMEDAY']} paket")
-            if shipping_counts.get("NEXT DAY", 0) > 0:
-                svc_lines.append(f"• 🚀 <b>Next Day:</b> {shipping_counts['NEXT DAY']} paket")
-            if shipping_counts.get("REGULER", 0) > 0:
-                svc_lines.append(f"• 🚚 <b>Reguler:</b> {shipping_counts['REGULER']} paket")
-            if shipping_counts.get("HEMAT", 0) > 0:
-                svc_lines.append(f"• 🏷️ <b>Hemat:</b> {shipping_counts['HEMAT']} paket")
-            if shipping_counts.get("KARGO", 0) > 0:
-                svc_lines.append(f"• 🚛 <b>Kargo:</b> {shipping_counts['KARGO']} paket")
+            svc_labels = [
+                ("INSTANT", "⚡", "Instant"),
+                ("SAMEDAY", "🕒", "Sameday"),
+                ("NEXT DAY", "🚀", "Next Day"),
+                ("REGULER", "🚚", "Reguler"),
+                ("HEMAT", "🏷️", "Hemat"),
+                ("KARGO", "🚛", "Kargo")
+            ]
+            for key, icon, label in svc_labels:
+                cnt = shipping_counts.get(key, 0)
+                if cnt > 0:
+                    svc_lines.append(f"• {icon} <b>{label}:</b> {cnt} paket")
 
             if svc_lines:
                 msg_lines.append("🚚 <b>Rincian Layanan Pengiriman:</b>")
@@ -2635,21 +2796,32 @@ class GoogleSheetsManager:
                 msg_lines.append("")
 
             if detail_keluar:
-                msg_lines.append("<b>Rincian Pengiriman Barang Hari Ini:</b>")
+                msg_lines.append("📋 <b>Rincian Barang Keluar (Cek Isi Packing):</b>")
                 sorted_items = sorted(detail_keluar.items(), key=lambda x: x[1]["qty"], reverse=True)
                 for sku, data in sorted_items:
                     msg_lines.append(f"• <b>[{sku}]</b> {data['nama']}: <b>{data['qty']} pcs</b>")
             else:
-                msg_lines.append("<i>(Tidak ada mutasi barang keluar yang tercatat hari ini)</i>")
+                msg_lines.append("<i>(Belum ada pengiriman / mutasi barang keluar yang tercatat hari ini)</i>")
 
-            msg_lines.append("\n━━━━━━━━━━━━━━━━━━━━━━")
-            msg_lines.append("📌 <b>Informasi Jam Operasional:</b>")
-            msg_lines.append("• Layanan packing & input resi hari ini telah <b>resmi selesai</b>.")
-            msg_lines.append("• Resi atau orderan yang masuk setelah jam 18:00 WITA (17:00 WIB) tetap dicatat otomatis oleh bot, dan dijadwalkan dipacking pada kloter pertama besok pagi mulai pukul 08:00 WITA.")
-            msg_lines.append("\n🙏 <i>Terima kasih atas dedikasi dan kerja keras seluruh seller & tim logistik hari ini! 🚀</i>")
+            if unprinted_count > 0:
+                msg_lines.append(f"\n⚠️ <b>Catatan Packing:</b> Masih ada <b>{unprinted_count} resi</b> berstatus <i>Belum Dicetak</i> di antrian. Pastikan cek ulang sebelum tutup packing.")
+
+            if is_closing:
+                msg_lines.append("\n━━━━━━━━━━━━━━━━━━━━━━")
+                msg_lines.append("📌 <b>Informasi Jam Operasional:</b>")
+                msg_lines.append("• Layanan packing & input resi hari ini telah <b>resmi selesai</b>.")
+                msg_lines.append("• Resi atau orderan yang masuk setelah jam 18:00 WITA (17:00 WIB) tetap dicatat otomatis oleh bot, dan dijadwalkan dipacking pada kloter pertama besok pagi mulai pukul 08:00 WITA.")
+                msg_lines.append("\n🙏 <i>Terima kasih atas dedikasi dan kerja keras seluruh seller & tim logistik hari ini! 🚀</i>")
+            else:
+                msg_lines.append("\n━━━━━━━━━━━━━━━━━━━━━━")
+                msg_lines.append("💡 <i>Cocokkan jumlah paket fisik per ekspedisi di atas sebelum serah-terima kurir pickup.</i>")
+
             return "\n".join(msg_lines)
 
         return self._execute_with_retry(_recap)
+
+    def get_evening_recap_text(self, target_date: Optional[str] = None) -> str:
+        return self.get_packing_recap_text(target_date=target_date, is_closing=True)
 
     def get_leaderboard_text(self, target_date: Optional[str] = None) -> str:
         """Menghasilkan teks ranking leaderboard seller pengirim resi terbanyak hari ini beserta rincian produk."""
@@ -3834,9 +4006,10 @@ def get_admin_dashboard_markup(is_superadmin_user: bool = False) -> dict:
         ],
         [
             {"text": "🖨️ Gabung Resi 100x150mm", "callback_data": "btn_print_menu"},
-            {"text": "🏆 Leaderboard Seller", "callback_data": "btn_leaderboard"}
+            {"text": "📦 Rekap Kirim & Packing", "callback_data": "btn_rekap_kirim"}
         ],
         [
+            {"text": "🏆 Leaderboard Seller", "callback_data": "btn_leaderboard"},
             {"text": "📊 Unduh Laporan Excel", "callback_data": "btn_export"}
         ]
     ]
@@ -3906,6 +4079,7 @@ def get_print_queue_menu_markup(chat_type: str = "private") -> Tuple[str, dict]:
         buttons.append([{"text": f"📦 Gabung Semua Resi Hari Ini ({total_all} Resi)", "callback_data": "cb_merge_all_compact"}])
     if total_unprinted > 0:
         buttons.append([{"text": "✅ Tandai Semua Sudah Dicetak", "callback_data": "cb_print_mark_done"}])
+    buttons.append([{"text": "📦 Rekap Pengiriman & Packing", "callback_data": "btn_rekap_kirim"}])
     buttons.append([{"text": "🔄 Refresh Antrian", "callback_data": "btn_print_menu"}])
     if chat_type == "private":
         buttons.append([{"text": "🔙 Kembali ke Menu Utama", "callback_data": "btn_menu_utama"}])
@@ -4263,7 +4437,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     user_name = (from_user.get("first_name", "") + " " + from_user.get("last_name", "")).strip() or "Admin"
 
     chat_type = chat.get("type", "")
-    is_print_cb = data.startswith(("btn_print_menu", "cb_p150_", "cb_merge_", "cb_print_", "cb_tgl_print_"))
+    is_print_cb = data.startswith(("btn_print_menu", "btn_rekap_kirim", "cb_p150_", "cb_merge_", "cb_print_", "cb_tgl_print_"))
 
     # Verifikasi Otorisasi: Tombol admin hanya bisa diklik oleh user yang terotorisasi,
     # kecuali tombol cetak/gabung resi di grup operasional yang boleh diakses staf/seller.
@@ -4284,6 +4458,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             "do_opname_": "⏳ Menyimpan stock opname...",
             "cb_print_mark_done": "⏳ Memperbarui status cetak...",
             "btn_print_menu": "⏳ Memuat antrian cetak...",
+            "btn_rekap_kirim": "⏳ Menghitung rekap pengiriman & ekspedisi...",
             "btn_leaderboard": "⏳ Memuat leaderboard...",
             "btn_seller_detail": "⏳ Memuat rincian seller...",
             "btn_stok_p": "⏳ Memuat katalog stok...",
@@ -4636,6 +4811,19 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         ]}
         telegram_client.edit_message_text(chat_id, message_id, detail_text, reply_markup=markup)
         return True, "cb_seller_detail_sent"
+
+    elif data == "btn_rekap_kirim":
+        recap_text = sheets_manager.get_packing_recap_text(is_closing=False)
+        recap_btns = [
+            [
+                {"text": "🔄 Refresh Rekap", "callback_data": "btn_rekap_kirim"},
+                {"text": "🖨️ Gabung & Cetak Resi", "callback_data": "btn_print_menu"}
+            ]
+        ]
+        if chat_type == "private":
+            recap_btns.append([{"text": "🔙 Kembali ke Menu Utama", "callback_data": "btn_menu_utama"}])
+        telegram_client.edit_message_text(chat_id, message_id, recap_text, reply_markup={"inline_keyboard": recap_btns})
+        return True, "cb_rekap_kirim_sent"
 
     # 11. Unduh File Excel Langsung ke Chat
     elif data == "btn_export":
@@ -5419,9 +5607,46 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         telegram_client.send_message(chat_id, briefing_text, reply_to_message_id=message_id, parse_mode="HTML")
         return True, "briefing_pagi_sent", {}
 
+    if clean_text in [
+        "/rekap_paket", "/rekap_kirim", "/rekap_packing", "/cek_paket",
+        "rekap pengiriman", "rekap paket", "rekap packing", "hitung ulang"
+    ]:
+        rekap_loading_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Menghitung total pengiriman, ekspedisi, &amp; rincian barang keluar hari ini...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
+        recap_text = sheets_manager.get_packing_recap_text(is_closing=False)
+        recap_btns = [
+            [
+                {"text": "🔄 Refresh Rekap", "callback_data": "btn_rekap_kirim"},
+                {"text": "🖨️ Gabung & Cetak Resi", "callback_data": "btn_print_menu"}
+            ]
+        ]
+        if chat_type == "private":
+            recap_btns.append([{"text": "🔙 Menu Utama", "callback_data": "btn_menu_utama"}])
+        telegram_client.send_or_edit_message(
+            chat_id,
+            recap_text,
+            reply_to_message_id=message_id,
+            loading_msg_id=rekap_loading_id,
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": recap_btns}
+        )
+        return True, "rekap_packing_sent", {}
+
     if clean_text in ["/rekap_sore", "/rekap", "rekap sore", "tutup buku"]:
+        rekap_loading_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Menyusun rekap pengiriman &amp; tutup buku hari ini...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
         recap_text = sheets_manager.get_evening_recap_text()
-        telegram_client.send_message(chat_id, recap_text, reply_to_message_id=message_id, parse_mode="HTML")
+        telegram_client.send_or_edit_message(
+            chat_id, recap_text, reply_to_message_id=message_id, loading_msg_id=rekap_loading_id, parse_mode="HTML"
+        )
         return True, "rekap_sore_sent", {}
 
     # -------------------------------------------------------------------------
@@ -5505,8 +5730,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             "• Ketik order: <i>'Kirim 1 Dephero dan 2 Habbafit'</i>\n"
             "• Ketik kemasan: <i>'Siapin 2 box G-MAX & 1 lusin Bio Binahong'</i>\n"
             "👉 <i>Stok otomatis dipotong &amp; dilindungi Anti-Duplicate Resi!</i>\n\n"
-            "🖨️ <b>2. Gabung &amp; Cetak Resi (100mm x 150mm):</b>\n"
-            "• <code>/gabung_resi</code> (Gabung resi jadi 1 file PDF 100x150mm siap thermal print!)\n\n"
+            "🖨️ <b>2. Gabung Resi &amp; Rekap Packing:</b>\n"
+            "• <code>/gabung_resi</code> (Gabung resi jadi 1 file PDF 100x150mm siap thermal print!)\n"
+            "• <code>/rekap_paket</code> (Hitung ulang total pengiriman, ekspedisi &amp; barang keluar hari ini)\n\n"
             "📊 <b>3. Pengecekan Sisa Stok:</b>\n"
             "• <code>/stok</code> (Cek seluruh sisa stok barang gudang)\n"
             "• <code>/stok [Nama / SKU]</code> (Cek sisa stok produk tertentu, misal: <code>/stok dephero</code>)\n"
