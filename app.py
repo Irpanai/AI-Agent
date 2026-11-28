@@ -1293,6 +1293,10 @@ def build_100x150_page_from_image(
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
 
+    # Optimalkan resolusi agar tetap tajam untuk printer thermal 300 DPI (~1200px) namun ukuran PDF jauh lebih kecil
+    if max(img.size) > 1280:
+        img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+
     img_w, img_h = img.size
     margin_x = 1.5 * mm
     top_margin = 1.5 * mm
@@ -1307,7 +1311,7 @@ def build_100x150_page_from_image(
     draw_y = bottom_reserved + (avail_h - draw_h) / 2.0
 
     img_buf = io.BytesIO()
-    img.save(img_buf, format="JPEG", quality=92)
+    img.save(img_buf, format="JPEG", quality=78, optimize=True)
     img_buf.seek(0)
 
     pdf_buf = io.BytesIO()
@@ -1416,6 +1420,11 @@ def merge_resis_to_single_pdf(
             "skipped": skipped,
             "layanan_counts": {}
         }
+
+    try:
+        writer.compress_identical_objects(remove_identicals=True, remove_orphans=True)
+    except Exception:
+        pass
 
     out_buf = io.BytesIO()
     writer.write(out_buf)
@@ -3706,6 +3715,10 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             )
             return False, "print_queue_empty"
 
+        if only_unprinted:
+            # Tandai lebih awal sebelum download paralel agar webhook retry tidak memproses antrian dua kali
+            sheets_manager.mark_print_queue_printed([e["queue_id"] for e in entries])
+
         pdf_bytes, stats = merge_resis_to_single_pdf(entries, compact_one_page=compact_one_page)
         if not pdf_bytes:
             telegram_client.send_message(
@@ -3714,9 +3727,6 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
                 reply_to_message_id=message_id
             )
             return False, "merge_pdf_failed"
-
-        if only_unprinted:
-            sheets_manager.mark_print_queue_printed([e["queue_id"] for e in entries])
 
         now_wita = datetime.now(timezone(timedelta(hours=8)))
         mode_tag = "Ringkas" if compact_one_page else "Lengkap"
@@ -4450,31 +4460,61 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             )
             return False, "opname_not_in_private", {}
 
-        # Format: /opname [SKU] [selisih] [alasan]
-        parts = pesan_seller.split(maxsplit=3)
-        if len(parts) < 4:
+        # Format: /opname [SKU] [selisih] [alasan] (mendukung SKU berspasi seperti 'MHPD 016')
+        raw_op = pesan_seller.strip()
+        m_op = re.match(
+            r"^(?:/opname|opname)\s+([A-Za-z]{2,10}\s+\d{1,5}|[A-Za-z0-9_-]+)\s+([+-]?\d+)(?:\s+(.+))?$",
+            raw_op,
+            flags=re.IGNORECASE
+        )
+        if not m_op:
+            # Fallback bila user menuliskan nama produk berspasi sebelum selisih bertanda (+30 / -2)
+            m_op = re.match(
+                r"^(?:/opname|opname)\s+(.+?)\s+([+-]\d+)(?:\s+(.+))?$",
+                raw_op,
+                flags=re.IGNORECASE
+            )
+
+        if not m_op:
             msg = (
                 "⚠️ Format salah! Gunakan format:\n"
                 "<code>/opname [Kode_SKU] [Selisih_Qty] [Alasan]</code>\n\n"
                 "Contoh (Barang Pecah / Hilang):\n"
                 "<code>/opname MHPD 021 -2 Pecah saat bongkar muat</code>\n\n"
                 "Contoh (Fisik Lebih Banyak):\n"
-                "<code>/opname MHPD 004 +5 Lebih hitung fisik gudang</code>"
+                "<code>/opname MHPD 016 +30 Koreksi selisih resi</code>"
             )
             telegram_client.send_message(chat_id, msg, reply_to_message_id=message_id, parse_mode="HTML")
             return False, "invalid_opname_format", {}
 
-        sku_target = parts[1].strip().upper()
+        sku_raw = m_op.group(1).strip()
+        sku_target = re.sub(r"\s+", " ", sku_raw).upper()
+        # Normalisasi MHPD016 -> MHPD 016 jika tanpa spasi
+        m_compact_sku = re.fullmatch(r"([A-Za-z]+)(\d+)", sku_target)
+        if m_compact_sku and not sheets_manager.get_nama_standar_by_sku(sku_target):
+            candidate_spaced = f"{m_compact_sku.group(1)} {m_compact_sku.group(2)}"
+            if sheets_manager.get_nama_standar_by_sku(candidate_spaced):
+                sku_target = candidate_spaced
+
         try:
-            diff_qty = int(parts[2].replace("+", "").strip())
+            diff_qty = int(m_op.group(2).replace("+", "").strip())
         except ValueError:
             telegram_client.send_message(chat_id, "⚠️ Nilai selisih Qty harus berupa angka (contoh: -2 atau +5).", reply_to_message_id=message_id)
             return False, "invalid_opname_qty", {}
 
-        alasan_opname = parts[3].strip()
+        alasan_opname = (m_op.group(3) or "Koreksi Admin").strip()
         cur_qty, new_qty, success, nama_barang = sheets_manager.perform_stock_opname(
             sku_target, diff_qty, alasan_opname, admin_name=user_name
         )
+
+        # Jika belum cocok langsung di Stok_Barang, coba cari SKU via Kamus Alias
+        if not success:
+            alias_sku = sheets_manager.search_kamus_alias(sku_raw)
+            if alias_sku:
+                sku_target = alias_sku
+                cur_qty, new_qty, success, nama_barang = sheets_manager.perform_stock_opname(
+                    sku_target, diff_qty, alasan_opname, admin_name=user_name
+                )
 
         if not success:
             telegram_client.send_message(chat_id, f"⚠️ SKU <code>{sku_target}</code> tidak ditemukan di database stok.", reply_to_message_id=message_id, parse_mode="HTML")
@@ -5234,14 +5274,31 @@ def api_leaderboard():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
+_PROCESSED_UPDATE_IDS: Dict[int, float] = {}
+_UPDATE_ID_LOCK = threading.Lock()
+
+
 @app.route("/webhook", methods=["POST"])
 @app.route("/api/webhook", methods=["POST"])
 def telegram_webhook():
-    """Endpoint webhook Telegram."""
+    """Endpoint webhook Telegram dengan proteksi anti-duplikasi update_id."""
     try:
         data = request.get_json(force=True, silent=True)
         if not data:
             return jsonify({"status": "ignored", "reason": "empty_payload"}), 200
+
+        update_id = data.get("update_id")
+        if update_id is not None:
+            now_ts = time.time()
+            with _UPDATE_ID_LOCK:
+                if update_id in _PROCESSED_UPDATE_IDS:
+                    logger.info(f"Melewati webhook retry duplikat update_id={update_id}")
+                    return jsonify({"status": "ignored", "reason": "duplicate_update_id"}), 200
+                _PROCESSED_UPDATE_IDS[update_id] = now_ts
+                if len(_PROCESSED_UPDATE_IDS) > 500:
+                    cutoff = now_ts - 600
+                    for k in [uid for uid, ts in _PROCESSED_UPDATE_IDS.items() if ts < cutoff]:
+                        _PROCESSED_UPDATE_IDS.pop(k, None)
 
         callback_query = data.get("callback_query")
         if callback_query:
