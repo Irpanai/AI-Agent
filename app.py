@@ -19,6 +19,7 @@ Fitur Unggulan:
 import os
 import re
 import io
+import uuid
 import base64
 import json
 import time
@@ -26,6 +27,7 @@ import shutil
 import tempfile
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, timedelta, timezone
 from typing import Dict, Any, Optional, Tuple, List
 import gspread
@@ -34,6 +36,10 @@ from flask import Flask, request, jsonify, render_template
 from dotenv import load_dotenv
 import requests
 import pypdf
+from PIL import Image, ImageOps
+from reportlab.pdfgen import canvas as rl_canvas
+from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -554,9 +560,9 @@ def detect_shipping_service(text: str, default: str = "REGULER") -> Tuple[str, s
         kurir = "GoSend"
     elif re.search(r'\b(grabexpress|grab-express|grab)\b', txt):
         kurir = "GrabExpress"
-    elif re.search(r'\b(spx|shopee\s*xpress|shopee\s*express)\b', txt):
+    elif re.search(r'\b(spx[a-z0-9]*|shopee\s*xpress|shopee\s*express)\b', txt):
         kurir = "SPX Express"
-    elif re.search(r'\b(j&t|jnt|jet\s*express)\b', txt):
+    elif re.search(r'\b(j&t|jnt|jet\s*express|j[px]\d{8,})\b', txt):
         kurir = "J&T Express"
     elif re.search(r'\b(sicepat|si\s*cepat)\b', txt):
         kurir = "SiCepat"
@@ -660,7 +666,8 @@ class TelegramClient:
         chat_id: int,
         text: str,
         reply_to_message_id: Optional[int] = None,
-        parse_mode: Optional[str] = None
+        parse_mode: Optional[str] = None,
+        reply_markup: Optional[dict] = None
     ) -> bool:
         """Mengirim pesan teks ke chat atau grup Telegram."""
         if not self.token:
@@ -668,7 +675,7 @@ class TelegramClient:
             return False
 
         endpoint = f"{self.api_url}/sendMessage"
-        payload = {
+        payload: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
         }
@@ -676,6 +683,8 @@ class TelegramClient:
             payload["reply_to_message_id"] = reply_to_message_id
         if parse_mode:
             payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
 
         for attempt in range(1, 4):
             try:
@@ -785,9 +794,11 @@ class TelegramClient:
         filename: str,
         caption: Optional[str] = None,
         reply_to_message_id: Optional[int] = None,
-        parse_mode: Optional[str] = "HTML"
+        parse_mode: Optional[str] = "HTML",
+        mime_type: Optional[str] = None,
+        reply_markup: Optional[dict] = None
     ) -> bool:
-        """Mengirim dokumen/file (seperti .xlsx) langsung ke chat Telegram."""
+        """Mengirim dokumen/file (seperti .xlsx atau .pdf) langsung ke chat Telegram."""
         if not self.token:
             return False
 
@@ -799,18 +810,26 @@ class TelegramClient:
             data["parse_mode"] = parse_mode
         if reply_to_message_id:
             data["reply_to_message_id"] = reply_to_message_id
+        if reply_markup:
+            data["reply_markup"] = json.dumps(reply_markup)
+
+        if not mime_type:
+            if filename.lower().endswith(".pdf"):
+                mime_type = "application/pdf"
+            else:
+                mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
         files = {
             "document": (
                 filename,
                 io.BytesIO(file_bytes),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                mime_type
             )
         }
 
         for attempt in range(1, 4):
             try:
-                response = self.session.post(endpoint, data=data, files=files, timeout=35)
+                response = self.session.post(endpoint, data=data, files=files, timeout=45)
                 res_data = response.json()
                 if not res_data.get("ok"):
                     logger.error(f"Telegram sendDocument gagal: {res_data}")
@@ -886,55 +905,514 @@ class TelegramClient:
             return False, {"error": str(e)}
 
 
-def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
-    """Mengekstrak teks dari file PDF resi."""
+# Ukuran standar resi cetak thermal: 100mm x 150mm
+LABEL_WIDTH_PT = 100.0 * mm
+LABEL_HEIGHT_PT = 150.0 * mm
+STAMP_FOOTER_HEIGHT_PT = 13.5 * mm
+
+
+def normalize_filename_for_parsing(file_name: str) -> str:
+    """Membersihkan nama file resi agar mudah dibaca AI, regex qty, dan Kamus Alias."""
+    if not file_name:
+        return ""
+    base = re.sub(r"\.(pdf|jpg|jpeg|png|webp)$", "", file_name.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"[_\-.+]+", " ", base)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def extract_pdf_pages_info(pdf_bytes: bytes) -> Tuple[str, int, List[str]]:
+    """Mengekstrak teks per halaman dari file PDF resi beserta jumlah halamannya."""
     try:
         reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
-        extracted_texts = []
-        for page in reader.pages:
-            t = page.extract_text()
+        page_texts: List[str] = []
+        annotated_blocks: List[str] = []
+        for idx, page in enumerate(reader.pages, start=1):
+            t = (page.extract_text() or "").strip()
+            page_texts.append(t)
             if t:
-                extracted_texts.append(t)
-        return "\n".join(extracted_texts).strip()
+                annotated_blocks.append(f"--- Halaman {idx} ---\n{t}")
+        return "\n".join(annotated_blocks).strip(), len(reader.pages), page_texts
     except Exception as e:
         logger.error(f"Gagal mengekstrak teks dari PDF: {e}")
+        return "", 1, []
+
+
+def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
+    """Mengekstrak teks dari seluruh halaman file PDF resi."""
+    text, _, _ = extract_pdf_pages_info(pdf_bytes)
+    return text
+
+
+def is_pdf_page_meaningful(page: Any) -> bool:
+    """Memeriksa apakah halaman PDF berisi konten nyata (teks, gambar, atau objek) agar halaman kosong dapat dibuang."""
+    try:
+        txt = (page.extract_text() or "").strip()
+        if len(txt) >= 5:
+            return True
+        if getattr(page, "images", None) and len(page.images) > 0:
+            return True
+        resources = page.get("/Resources")
+        if resources and hasattr(resources, "get") and resources.get("/XObject"):
+            return True
+        contents = page.get_contents()
+        if contents is not None:
+            raw_len = len(contents.get_data() or b"")
+            if raw_len > 150:
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def detect_best_label_page_index(reader: pypdf.PdfReader, ai_label_page: Optional[int] = None) -> int:
+    """
+    Memilih 1 indeks halaman (0-based) yang paling tepat sebagai halaman label utama resi
+    dari file PDF multi-halaman (1-3 halaman).
+    """
+    total = len(reader.pages)
+    if total <= 1:
+        return 0
+
+    valid_indices = [i for i, p in enumerate(reader.pages) if is_pdf_page_meaningful(p)]
+    if not valid_indices:
+        return 0
+    if len(valid_indices) == 1:
+        return valid_indices[0]
+
+    if ai_label_page and 1 <= ai_label_page <= total and (ai_label_page - 1) in valid_indices:
+        return ai_label_page - 1
+
+    best_idx = valid_indices[0]
+    best_score = -999
+    for idx in valid_indices:
+        page = reader.pages[idx]
+        txt = (page.extract_text() or "").lower()
+        score = 0
+        if idx == 0:
+            score += 3
+        for kw in ["resi", "awb", "penerima", "pengirim", "cod", "shopee", "spx", "j&t", "jne", "sicepat", "anteraja", "gosend", "grab", "berat", "weight"]:
+            if kw in txt:
+                score += 2
+        try:
+            if getattr(page, "images", None) and len(page.images) > 0:
+                score += 4
+            resources = page.get("/Resources")
+            if resources and hasattr(resources, "get") and resources.get("/XObject"):
+                score += 3
+        except Exception:
+            pass
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx
+
+
+def _sanitize_pdf_text(text: str) -> str:
+    """Membersihkan karakter non-Latin-1 (seperti emoji) agar tercetak rapi dengan font standar thermal."""
+    if not text:
         return ""
+    return text.encode("latin-1", errors="ignore").decode("latin-1").strip()
 
 
-def extract_content_from_message(message: dict) -> Tuple[str, Optional[bytes], Optional[str]]:
-    """Mengekstrak teks, PDF resi, atau foto dari message Telegram."""
-    caption_or_text = message.get("text") or message.get("caption") or ""
+def _wrap_pdf_lines(text: str, font_name: str, font_size: float, max_width: float, max_lines: int = 2) -> List[str]:
+    """Membungkus teks agar pas di dalam lebar label 100mm tanpa terpotong keluar batas."""
+    from reportlab.pdfbase import pdfmetrics
+    words = _sanitize_pdf_text(text).split()
+    if not words:
+        return []
+    lines: List[str] = []
+    current = ""
+    for w in words:
+        candidate = f"{current} {w}".strip() if current else w
+        if pdfmetrics.stringWidth(candidate, font_name, font_size) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+                current = w
+            else:
+                lines.append(w)
+                current = ""
+            if len(lines) >= max_lines:
+                break
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    elif current and len(lines) == max_lines:
+        last = lines[-1]
+        while last and pdfmetrics.stringWidth(last + "...", font_name, font_size) > max_width:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "..."
+    return lines[:max_lines]
+
+
+def _draw_warehouse_stamp_on_canvas(
+    c: Any,
+    items_summary: str,
+    layanan: str,
+    no_resi: str,
+    file_name: str,
+    page_info: str = ""
+):
+    """Menggambar stempel identifikasi barang & prioritas di bagian bawah stiker 100x150mm."""
+    layanan_clean = _sanitize_pdf_text((layanan or "REGULER").upper()) or "REGULER"
+    items_clean = _sanitize_pdf_text(items_summary) or "Lihat Rincian Resi"
+    resi_clean = _sanitize_pdf_text(no_resi) or "-"
+    fname_clean = _sanitize_pdf_text(normalize_filename_for_parsing(file_name))
+    if len(fname_clean) > 28:
+        fname_clean = fname_clean[:25] + "..."
+
+    # Background putih solid + garis batas tipis atas agar kontras tajam di printer thermal
+    c.setFillColorRGB(1, 1, 1)
+    c.rect(0, 0, LABEL_WIDTH_PT, STAMP_FOOTER_HEIGHT_PT, stroke=0, fill=1)
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setLineWidth(0.8)
+    c.line(2 * mm, STAMP_FOOTER_HEIGHT_PT, LABEL_WIDTH_PT - 2 * mm, STAMP_FOOTER_HEIGHT_PT)
+
+    c.setFillColorRGB(0, 0, 0)
+    max_text_w = LABEL_WIDTH_PT - 5 * mm
+    header_line = f"[{layanan_clean}] {items_clean}"
+    wrapped = _wrap_pdf_lines(header_line, "Helvetica-Bold", 7.2, max_text_w, max_lines=2)
+
+    y_pos = STAMP_FOOTER_HEIGHT_PT - 3.6 * mm
+    c.setFont("Helvetica-Bold", 7.2)
+    for ln in wrapped:
+        c.drawString(2.5 * mm, y_pos, ln)
+        y_pos -= 3.1 * mm
+
+    meta_parts = [f"Resi: {resi_clean}"]
+    if fname_clean:
+        meta_parts.append(f"File: {fname_clean}")
+    if page_info:
+        meta_parts.append(_sanitize_pdf_text(page_info))
+    meta_line = " | ".join(meta_parts)
+    c.setFont("Helvetica", 5.8)
+    meta_wrapped = _wrap_pdf_lines(meta_line, "Helvetica", 5.8, max_text_w, max_lines=1)
+    if meta_wrapped:
+        c.drawString(2.5 * mm, 2.0 * mm, meta_wrapped[0])
+
+
+def create_stamp_overlay_pdf(
+    items_summary: str,
+    layanan: str,
+    no_resi: str,
+    file_name: str,
+    page_info: str = ""
+) -> bytes:
+    """Membuat PDF overlay 1 halaman ukuran 100mm x 150mm berisi stempel info produk."""
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(LABEL_WIDTH_PT, LABEL_HEIGHT_PT))
+    _draw_warehouse_stamp_on_canvas(c, items_summary, layanan, no_resi, file_name, page_info=page_info)
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def build_100x150_pages_from_pdf(
+    pdf_bytes: bytes,
+    items_summary: str = "",
+    layanan: str = "REGULER",
+    no_resi: str = "",
+    file_name: str = "",
+    compact_one_page: bool = True,
+    ai_label_page: Optional[int] = None
+) -> Tuple[List[Any], int, int]:
+    """
+    Mengonversi file PDF resi (1-3+ halaman) menjadi daftar halaman ukuran standar
+    100mm x 150mm lengkap dengan stempel info produk & layanan di bagian bawah.
+    """
+    reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+    orig_count = len(reader.pages)
+    if orig_count == 0:
+        return [], 0, 0
+
+    if compact_one_page:
+        selected_indices = [detect_best_label_page_index(reader, ai_label_page=ai_label_page)]
+    else:
+        selected_indices = [i for i, p in enumerate(reader.pages) if is_pdf_page_meaningful(p)]
+        if not selected_indices:
+            selected_indices = [0]
+
+    margin_x = 1.5 * mm
+    top_margin = 1.5 * mm
+    bottom_reserved = STAMP_FOOTER_HEIGHT_PT + 1.0 * mm
+    avail_w = LABEL_WIDTH_PT - (2.0 * margin_x)
+    avail_h = LABEL_HEIGHT_PT - top_margin - bottom_reserved
+
+    out_pages: List[Any] = []
+    for pos, idx in enumerate(selected_indices, start=1):
+        src_page = reader.pages[idx]
+        try:
+            if getattr(src_page, "rotation", 0):
+                src_page.transfer_rotation_to_content()
+        except Exception:
+            pass
+
+        mbox = src_page.mediabox
+        src_w = max(1.0, float(mbox.width))
+        src_h = max(1.0, float(mbox.height))
+        src_left = float(mbox.left)
+        src_bottom = float(mbox.bottom)
+
+        scale = min(avail_w / src_w, avail_h / src_h)
+        tx = (LABEL_WIDTH_PT - src_w * scale) / 2.0 - src_left * scale
+        ty = bottom_reserved + (avail_h - src_h * scale) / 2.0 - src_bottom * scale
+
+        tmp_writer = pypdf.PdfWriter()
+        dest_page = tmp_writer.add_blank_page(width=LABEL_WIDTH_PT, height=LABEL_HEIGHT_PT)
+        op = pypdf.Transformation().scale(scale, scale).translate(tx, ty)
+        dest_page.merge_transformed_page(src_page, op)
+
+        p_info = f"Hal {idx + 1}/{orig_count}" if orig_count > 1 else ""
+        stamp_bytes = create_stamp_overlay_pdf(items_summary, layanan, no_resi, file_name, page_info=p_info)
+        stamp_reader = pypdf.PdfReader(io.BytesIO(stamp_bytes))
+        dest_page.merge_page(stamp_reader.pages[0])
+        out_pages.append(dest_page)
+
+    return out_pages, orig_count, len(out_pages)
+
+
+def build_100x150_page_from_image(
+    img_bytes: bytes,
+    items_summary: str = "",
+    layanan: str = "REGULER",
+    no_resi: str = "",
+    file_name: str = ""
+) -> Any:
+    """Mengonversi gambar/foto resi (JPG/PNG) menjadi 1 halaman PDF ukuran 100mm x 150mm."""
+    img = Image.open(io.BytesIO(img_bytes))
+    img = ImageOps.exif_transpose(img)
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+
+    img_w, img_h = img.size
+    margin_x = 1.5 * mm
+    top_margin = 1.5 * mm
+    bottom_reserved = STAMP_FOOTER_HEIGHT_PT + 1.0 * mm
+    avail_w = LABEL_WIDTH_PT - (2.0 * margin_x)
+    avail_h = LABEL_HEIGHT_PT - top_margin - bottom_reserved
+
+    scale = min(avail_w / max(1, img_w), avail_h / max(1, img_h))
+    draw_w = img_w * scale
+    draw_h = img_h * scale
+    draw_x = (LABEL_WIDTH_PT - draw_w) / 2.0
+    draw_y = bottom_reserved + (avail_h - draw_h) / 2.0
+
+    img_buf = io.BytesIO()
+    img.save(img_buf, format="JPEG", quality=92)
+    img_buf.seek(0)
+
+    pdf_buf = io.BytesIO()
+    c = rl_canvas.Canvas(pdf_buf, pagesize=(LABEL_WIDTH_PT, LABEL_HEIGHT_PT))
+    c.drawImage(ImageReader(img_buf), draw_x, draw_y, width=draw_w, height=draw_h)
+    _draw_warehouse_stamp_on_canvas(c, items_summary, layanan, no_resi, file_name, page_info="Foto")
+    c.showPage()
+    c.save()
+
+    reader = pypdf.PdfReader(io.BytesIO(pdf_buf.getvalue()))
+    return reader.pages[0]
+
+
+def merge_resis_to_single_pdf(
+    entries: List[Dict[str, Any]],
+    compact_one_page: bool = True
+) -> Tuple[Optional[bytes], Dict[str, Any]]:
+    """
+    Mengunduh seluruh file resi dari Telegram (PDF multi-halaman atau Foto) secara paralel,
+    mengurutkan berdasarkan prioritas layanan (INSTANT > SAMEDAY > NEXT DAY > REGULER),
+    lalu menggabungkannya ke dalam 1 file PDF ukuran standar 100mm x 150mm.
+    """
+    priority_order = {
+        "INSTANT": 0,
+        "SAMEDAY": 1,
+        "NEXT DAY": 2,
+        "REGULER": 3,
+        "HEMAT": 4,
+        "KARGO": 5
+    }
+    sorted_entries = sorted(
+        entries,
+        key=lambda e: (priority_order.get((e.get("layanan") or "REGULER").upper(), 9), e.get("row_idx", 0))
+    )
+
+    def _download(item: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[bytes]]:
+        fid = item.get("file_id", "").strip()
+        if not fid:
+            return item, None
+        return item, telegram_client.get_file_bytes(fid)
+
+    downloaded: List[Tuple[Dict[str, Any], Optional[bytes]]] = []
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        downloaded = list(pool.map(_download, sorted_entries))
+
+    writer = pypdf.PdfWriter()
+    total_resi = 0
+    total_orig_pages = 0
+    total_out_pages = 0
+    skipped = 0
+    layanan_counts: Dict[str, int] = {}
+
+    for entry, fbytes in downloaded:
+        if not fbytes:
+            skipped += 1
+            continue
+
+        mime = (entry.get("mime_type") or "").lower()
+        fname = entry.get("file_name") or ""
+        layanan = (entry.get("layanan") or "REGULER").upper()
+        items_summary = entry.get("items_summary") or ""
+        no_resi = entry.get("no_resi") or ""
+        try:
+            ai_label_page = int(entry.get("halaman_label") or 0) or None
+        except (ValueError, TypeError):
+            ai_label_page = None
+
+        try:
+            if "pdf" in mime or fname.lower().endswith(".pdf"):
+                pages, orig_cnt, out_cnt = build_100x150_pages_from_pdf(
+                    fbytes,
+                    items_summary=items_summary,
+                    layanan=layanan,
+                    no_resi=no_resi,
+                    file_name=fname,
+                    compact_one_page=compact_one_page,
+                    ai_label_page=ai_label_page
+                )
+                for p in pages:
+                    writer.add_page(p)
+                total_orig_pages += orig_cnt
+                total_out_pages += out_cnt
+            else:
+                page = build_100x150_page_from_image(
+                    fbytes,
+                    items_summary=items_summary,
+                    layanan=layanan,
+                    no_resi=no_resi,
+                    file_name=fname
+                )
+                writer.add_page(page)
+                total_orig_pages += 1
+                total_out_pages += 1
+
+            total_resi += 1
+            layanan_counts[layanan] = layanan_counts.get(layanan, 0) + 1
+        except Exception as proc_err:
+            logger.error(f"Gagal memproses resi '{fname}' ({no_resi}) saat penggabungan PDF: {proc_err}")
+            skipped += 1
+
+    if total_out_pages == 0:
+        return None, {
+            "total_resi": 0,
+            "total_orig_pages": 0,
+            "total_out_pages": 0,
+            "skipped": skipped,
+            "layanan_counts": {}
+        }
+
+    out_buf = io.BytesIO()
+    writer.write(out_buf)
+    return out_buf.getvalue(), {
+        "total_resi": total_resi,
+        "total_orig_pages": total_orig_pages,
+        "total_out_pages": total_out_pages,
+        "skipped": skipped,
+        "layanan_counts": layanan_counts
+    }
+
+
+def extract_message_media_details(message: dict) -> Tuple[str, Optional[bytes], Optional[str], Dict[str, Any]]:
+    """
+    Mengekstrak teks, file PDF resi (seluruh halaman), atau foto dari message Telegram
+    beserta metadata nama file dan Telegram file_id untuk antrian cetak PDF 100x150mm.
+    """
+    caption_or_text = (message.get("text") or message.get("caption") or "").strip()
+    meta: Dict[str, Any] = {
+        "file_id": "",
+        "file_name": "",
+        "file_name_clean": "",
+        "mime_type": "",
+        "is_pdf": False,
+        "is_image": False,
+        "page_count": 0
+    }
 
     document = message.get("document")
     if document:
-        file_id = document.get("file_id")
+        file_id = document.get("file_id", "")
         file_name = document.get("file_name", "")
         mime_type = document.get("mime_type", "")
+        file_name_clean = normalize_filename_for_parsing(file_name)
         logger.info(f"Menerima dokumen resi: '{file_name}' ({mime_type})")
 
         file_bytes = telegram_client.get_file_bytes(file_id)
         if file_bytes:
             if file_name.lower().endswith(".pdf") or "pdf" in mime_type.lower():
-                extracted_pdf_text = extract_text_from_pdf_bytes(file_bytes)
-                combined_text = f"Nama File Resi: {file_name}\nIsi Teks Resi:\n{extracted_pdf_text}\n{caption_or_text}".strip()
-                logger.info(f"Hasil ekstraksi teks dari PDF ({len(extracted_pdf_text)} karakter).")
-                if len(extracted_pdf_text) > 10:
-                    return combined_text, None, None
-                else:
-                    return combined_text, file_bytes, "application/pdf"
+                extracted_pdf_text, page_count, _ = extract_pdf_pages_info(file_bytes)
+                meta.update({
+                    "file_id": file_id,
+                    "file_name": file_name,
+                    "file_name_clean": file_name_clean,
+                    "mime_type": "application/pdf",
+                    "is_pdf": True,
+                    "page_count": page_count
+                })
+                parts = [f"Nama File: {file_name} ({file_name_clean})"]
+                if page_count > 1:
+                    parts.append(f"Total Halaman PDF: {page_count} halaman")
+                if extracted_pdf_text:
+                    parts.append(f"Isi Teks Resi:\n{extracted_pdf_text}")
+                if caption_or_text:
+                    parts.append(f"Catatan Caption: {caption_or_text}")
+                combined_text = "\n".join(parts).strip()
+                logger.info(f"Hasil ekstraksi teks dari PDF ({len(extracted_pdf_text)} karakter, {page_count} halaman).")
+                # Tetap kirim PDF ke Gemini bila <= 4.5MB agar halaman gambar/tabel terbaca penuh
+                media_payload = file_bytes if len(file_bytes) <= 4_500_000 else None
+                media_mime = "application/pdf" if media_payload else None
+                return combined_text, media_payload, media_mime, meta
+
             elif any(mime_type.lower().startswith(p) for p in ["image/", "photo/"]):
-                return caption_or_text or f"Foto resi: {file_name}", file_bytes, mime_type
+                meta.update({
+                    "file_id": file_id,
+                    "file_name": file_name,
+                    "file_name_clean": file_name_clean,
+                    "mime_type": mime_type,
+                    "is_image": True,
+                    "page_count": 1
+                })
+                parts = []
+                if file_name:
+                    parts.append(f"Nama File: {file_name} ({file_name_clean})")
+                if caption_or_text:
+                    parts.append(caption_or_text)
+                combined_text = "\n".join(parts).strip() or f"Foto resi: {file_name}"
+                return combined_text, file_bytes, mime_type, meta
 
     photos = message.get("photo")
     if photos and isinstance(photos, list):
         largest_photo = photos[-1]
-        file_id = largest_photo.get("file_id")
+        file_id = largest_photo.get("file_id", "")
+        msg_id = message.get("message_id", int(time.time()))
+        fname = f"foto_resi_{msg_id}.jpg"
         logger.info("Menerima foto resi dari Telegram.")
         img_bytes = telegram_client.get_file_bytes(file_id)
         if img_bytes:
-            return caption_or_text or "Foto resi kurir", img_bytes, "image/jpeg"
+            meta.update({
+                "file_id": file_id,
+                "file_name": fname,
+                "file_name_clean": "foto resi",
+                "mime_type": "image/jpeg",
+                "is_image": True,
+                "page_count": 1
+            })
+            return caption_or_text or "Foto resi kurir", img_bytes, "image/jpeg", meta
 
-    return caption_or_text.strip(), None, None
+    return caption_or_text, None, None, meta
+
+
+def extract_content_from_message(message: dict) -> Tuple[str, Optional[bytes], Optional[str]]:
+    """Mengekstrak teks, PDF resi, atau foto dari message Telegram."""
+    text, media_bytes, media_mime, _ = extract_message_media_details(message)
+    return text, media_bytes, media_mime
 
 
 telegram_client = TelegramClient(TELEGRAM_TOKEN)
@@ -956,6 +1434,7 @@ class GoogleSheetsManager:
     TAB_STOK = "Stok_Barang"
     TAB_KAMUS = "Kamus_Alias"
     TAB_MUTASI = "Riwayat_Mutasi"
+    TAB_ANTRIAN_CETAK = "Antrian_Cetak"
 
     def __init__(self, creds_path: str, spreadsheet_target: str):
         self.creds_path = creds_path
@@ -2227,6 +2706,173 @@ class GoogleSheetsManager:
 
         return self._execute_with_retry(_append)
 
+    def add_print_queue_item(
+        self,
+        chat_id: int,
+        pengirim: str,
+        file_id: str,
+        mime_type: str,
+        file_name: str,
+        no_resi: str,
+        layanan: str,
+        kurir: str,
+        items_summary: str,
+        jml_halaman: int = 1,
+        halaman_label: int = 1
+    ) -> Optional[str]:
+        """Menyimpan metadata & Telegram file_id resi ke Tab Antrian_Cetak untuk fitur Gabung Resi 100x150mm."""
+        if not file_id:
+            return None
+
+        queue_id = "Q" + uuid.uuid4().hex[:7].upper()
+
+        def _add():
+            try:
+                ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+            except gspread.exceptions.WorksheetNotFound:
+                ws = self.spreadsheet.add_worksheet(title=self.TAB_ANTRIAN_CETAK, rows=1000, cols=16)
+                self._worksheets[self.TAB_ANTRIAN_CETAK] = ws
+                ws.append_row([
+                    "Queue_ID", "Timestamp", "Tanggal", "Chat_ID", "Pengirim",
+                    "File_ID", "Mime_Type", "File_Name", "No_Resi", "Layanan",
+                    "Kurir", "Ringkasan_Barang", "Jml_Halaman", "Halaman_Label", "Status_Cetak"
+                ])
+
+            now_wita = datetime.now(timezone(timedelta(hours=8)))
+            ws.append_row([
+                queue_id,
+                now_wita.strftime("%d/%m/%Y %H:%M:%S"),
+                now_wita.strftime("%Y-%m-%d"),
+                str(chat_id),
+                pengirim.strip(),
+                file_id.strip(),
+                mime_type.strip(),
+                file_name.strip(),
+                no_resi.strip(),
+                layanan.strip().upper(),
+                kurir.strip(),
+                items_summary.strip(),
+                int(jml_halaman or 1),
+                int(halaman_label or 1),
+                "BELUM"
+            ])
+            return queue_id
+
+        try:
+            return self._execute_with_retry(_add)
+        except Exception as e:
+            logger.warning(f"Gagal menambah item ke Antrian_Cetak: {e}")
+            return None
+
+    def get_print_queue_items(
+        self,
+        target_date: Optional[str] = None,
+        only_unprinted: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Mengambil daftar resi yang masuk antrian cetak pada tanggal tertentu."""
+        def _get():
+            nonlocal target_date
+            if not target_date:
+                target_date = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+
+            try:
+                ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                records = ws.get_all_values()
+            except gspread.exceptions.WorksheetNotFound:
+                return []
+
+            items: List[Dict[str, Any]] = []
+            for row_idx, row in enumerate(records[1:], start=2):
+                if len(row) < 6:
+                    continue
+                row_tgl = row[2].strip() if len(row) > 2 else ""
+                if target_date not in row_tgl and not row_tgl.startswith(target_date):
+                    continue
+                status_cetak = (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM"
+                if only_unprinted and status_cetak == "TERCETAK":
+                    continue
+                items.append({
+                    "row_idx": row_idx,
+                    "queue_id": row[0].strip(),
+                    "timestamp": row[1].strip(),
+                    "tanggal": row_tgl,
+                    "chat_id": row[3].strip(),
+                    "pengirim": row[4].strip(),
+                    "file_id": row[5].strip(),
+                    "mime_type": row[6].strip() if len(row) > 6 else "",
+                    "file_name": row[7].strip() if len(row) > 7 else "",
+                    "no_resi": row[8].strip() if len(row) > 8 else "",
+                    "layanan": (row[9].strip().upper() if len(row) > 9 else "REGULER") or "REGULER",
+                    "kurir": row[10].strip() if len(row) > 10 else "",
+                    "items_summary": row[11].strip() if len(row) > 11 else "",
+                    "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
+                    "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
+                    "status_cetak": status_cetak
+                })
+            return items
+
+        return self._execute_with_retry(_get)
+
+    def get_print_queue_item_by_id(self, queue_id: str) -> Optional[Dict[str, Any]]:
+        """Mencari satu item resi dari Antrian_Cetak berdasarkan Queue_ID."""
+        qid = (queue_id or "").strip().upper()
+        if not qid:
+            return None
+
+        def _get_one():
+            try:
+                ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                records = ws.get_all_values()
+            except gspread.exceptions.WorksheetNotFound:
+                return None
+
+            for row_idx, row in enumerate(records[1:], start=2):
+                if row and row[0].strip().upper() == qid:
+                    return {
+                        "row_idx": row_idx,
+                        "queue_id": row[0].strip(),
+                        "timestamp": row[1].strip() if len(row) > 1 else "",
+                        "tanggal": row[2].strip() if len(row) > 2 else "",
+                        "chat_id": row[3].strip() if len(row) > 3 else "",
+                        "pengirim": row[4].strip() if len(row) > 4 else "",
+                        "file_id": row[5].strip() if len(row) > 5 else "",
+                        "mime_type": row[6].strip() if len(row) > 6 else "",
+                        "file_name": row[7].strip() if len(row) > 7 else "",
+                        "no_resi": row[8].strip() if len(row) > 8 else "",
+                        "layanan": (row[9].strip().upper() if len(row) > 9 else "REGULER") or "REGULER",
+                        "kurir": row[10].strip() if len(row) > 10 else "",
+                        "items_summary": row[11].strip() if len(row) > 11 else "",
+                        "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
+                        "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
+                        "status_cetak": (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM"
+                    }
+            return None
+
+        return self._execute_with_retry(_get_one)
+
+    def mark_print_queue_printed(self, queue_ids: List[str]) -> int:
+        """Menandai daftar Queue_ID sebagai TERCETAK pada kolom Status_Cetak."""
+        targets = {q.strip().upper() for q in queue_ids if q and q.strip()}
+        if not targets:
+            return 0
+
+        def _mark():
+            try:
+                ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                records = ws.get_all_values()
+            except gspread.exceptions.WorksheetNotFound:
+                return 0
+
+            cells = []
+            for row_idx, row in enumerate(records[1:], start=2):
+                if row and row[0].strip().upper() in targets:
+                    cells.append(gspread.Cell(row=row_idx, col=15, value="TERCETAK"))
+            if cells:
+                ws.update_cells(cells)
+            return len(cells)
+
+        return self._execute_with_retry(_mark)
+
 
 sheets_manager = GoogleSheetsManager(GOOGLE_SERVICE_ACCOUNT_FILE, SPREADSHEET_ID_OR_URL)
 
@@ -2287,18 +2933,22 @@ class GeminiNormalizer:
             "- 1 box / kotak umum = 10 pcs\n"
             "- 1 dus / karton = 24 pcs\n"
             "- Satuan botol, kapsul, tube, sachet, pcs, buah, pack = dihitung per satuan (1 unit = 1 pcs)\n\n"
-            "ATURAN EKSTRAKSI RESI, KURIR & MULTI-ITEM:\n"
-            "1. Ekstrak 'no_resi' dari teks/dokumen resi jika ada (misal nomor resi Anteraja, SPX, J&T, SiCepat, JNE, dsb). Jika tidak ada resi, isi string kosong \"\".\n"
+            "ATURAN EKSTRAKSI RESI, NAMA FILE, MULTI-HALAMAN & MULTI-ITEM:\n"
+            "1. Ekstrak 'no_resi' dari teks/dokumen/nama file resi jika ada (misal nomor resi Anteraja, SPX, J&T, SiCepat, JNE, dsb). Jika tidak ada resi, isi string kosong \"\".\n"
             "2. Ekstrak 'kurir' (nama ekspedisi/kurir, contoh: 'SPX', 'J&T', 'SiCepat', 'JNE', 'GoSend', 'GrabExpress', 'Anteraja', 'Paxel', 'Lion Parcel', dsb). Jika tidak terdeteksi, isi \"\".\n"
             "3. Ekstrak 'layanan_pengiriman': klasifikasikan jenis layanan pengiriman ke salah satu nilai persis ini: 'INSTANT', 'SAMEDAY', 'NEXT DAY', 'KARGO', 'HEMAT', 'REGULER'. Jika tidak tertera atau standar, isi 'REGULER'.\n"
-            "4. Ekstrak SEMUA barang dalam pesanan ke dalam list 'items'. Jika pesanan berisi lebih dari 1 macam barang (orderan campuran/bundle), masukkan seluruh barang ke dalam array 'items'.\n"
-            "5. Cocokkan setiap barang ke SKU terdekat di Master SKU. Jika barang tidak ada di Master SKU, set 'kode_sku': 'UNKNOWN' dan 'nama_standar': 'UNKNOWN'.\n"
-            "6. Nilai 'qty' HARUS bertipe integer dalam satuan PCS setelah dikonversi kemasannya.\n"
-            "7. Format output HARUS JSON valid dengan struktur persis seperti ini:\n"
+            "4. PENTING - BACA NAMA FILE & SELURUH HALAMAN PDF: Resi PDF sering memiliki 1-3 halaman di mana barcode di halaman 1 dan nama barang baru muncul di halaman 2 atau 3, ATAU nama barang tidak tercetak di dalam label namun tertulis pada 'Nama File'. WAJIB periksa seluruh halaman PDF maupun 'Nama File' untuk mengekstrak nama barang, kuantitas (qty), dan layanan pengiriman!\n"
+            "5. Tentukan juga 'halaman_label' (nomor halaman 1-based tempat barcode/resi utama berada, default 1) dan 'halaman_produk' (nomor halaman 1-based tempat nama barang ditemukan, atau 0 jika hanya dari Nama File, default 1).\n"
+            "6. Ekstrak SEMUA barang dalam pesanan ke dalam list 'items'. Jika pesanan berisi lebih dari 1 macam barang (orderan campuran/bundle), masukkan seluruh barang ke dalam array 'items'.\n"
+            "7. Cocokkan setiap barang ke SKU terdekat di Master SKU. Jika barang tidak ada di Master SKU, set 'kode_sku': 'UNKNOWN' dan 'nama_standar': 'UNKNOWN'.\n"
+            "8. Nilai 'qty' HARUS bertipe integer dalam satuan PCS setelah dikonversi kemasannya.\n"
+            "9. Format output HARUS JSON valid dengan struktur persis seperti ini:\n"
             "{\n"
             "  \"no_resi\": \"11004683469987\",\n"
             "  \"kurir\": \"SPX\",\n"
             "  \"layanan_pengiriman\": \"REGULER\",\n"
+            "  \"halaman_label\": 1,\n"
+            "  \"halaman_produk\": 2,\n"
             "  \"items\": [\n"
             "    {\n"
             "      \"kode_sku\": \"MHPD 021\",\n"
@@ -2486,7 +3136,10 @@ def get_admin_dashboard_markup(is_superadmin_user: bool = False) -> dict:
             {"text": "➕ Tambah Master SKU", "callback_data": "btn_tambah_sku"}
         ],
         [
-            {"text": "🏆 Leaderboard Seller", "callback_data": "btn_leaderboard"},
+            {"text": "🖨️ Gabung Resi 100x150mm", "callback_data": "btn_print_menu"},
+            {"text": "🏆 Leaderboard Seller", "callback_data": "btn_leaderboard"}
+        ],
+        [
             {"text": "📊 Unduh Laporan Excel", "callback_data": "btn_export"}
         ]
     ]
@@ -2495,6 +3148,69 @@ def get_admin_dashboard_markup(is_superadmin_user: bool = False) -> dict:
             {"text": "👑 Kelola Admin & Keamanan", "callback_data": "btn_superadmin_menu"}
         ])
     return {"inline_keyboard": keyboard}
+
+
+def get_print_queue_menu_markup(chat_type: str = "private") -> Tuple[str, dict]:
+    """Menampilkan status antrian resi hari ini dan tombol penggabungan PDF standar 100mm x 150mm."""
+    now_wita = datetime.now(timezone(timedelta(hours=8)))
+    tgl_str = now_wita.strftime("%d %B %Y")
+    all_items = sheets_manager.get_print_queue_items()
+    unprinted_items = [it for it in all_items if it.get("status_cetak") != "TERCETAK"]
+
+    total_all = len(all_items)
+    total_unprinted = len(unprinted_items)
+    orig_pages_unprinted = sum(it.get("jml_halaman", 1) for it in unprinted_items)
+
+    layanan_counts: Dict[str, int] = {}
+    for it in unprinted_items:
+        lay = it.get("layanan", "REGULER")
+        layanan_counts[lay] = layanan_counts.get(lay, 0) + 1
+
+    svc_parts = []
+    if layanan_counts.get("INSTANT", 0):
+        svc_parts.append(f"⚡ Instant ({layanan_counts['INSTANT']})")
+    if layanan_counts.get("SAMEDAY", 0):
+        svc_parts.append(f"🕒 Sameday ({layanan_counts['SAMEDAY']})")
+    if layanan_counts.get("NEXT DAY", 0):
+        svc_parts.append(f"🚀 Next Day ({layanan_counts['NEXT DAY']})")
+    if layanan_counts.get("REGULER", 0):
+        svc_parts.append(f"🚚 Reguler ({layanan_counts['REGULER']})")
+    if layanan_counts.get("HEMAT", 0):
+        svc_parts.append(f"🏷️ Hemat ({layanan_counts['HEMAT']})")
+    if layanan_counts.get("KARGO", 0):
+        svc_parts.append(f"🚛 Kargo ({layanan_counts['KARGO']})")
+
+    svc_line = f"🚚 <b>Prioritas Belum Cetak:</b> {', '.join(svc_parts)}\n" if svc_parts else ""
+
+    text = (
+        f"🖨️ <b>GABUNG &amp; CETAK RESI (STANDAR 100mm x 150mm)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📅 <i>Tanggal: {tgl_str}</i>\n\n"
+        f"📥 <b>Resi Belum Dicetak:</b> <b>{total_unprinted} resi</b> "
+        f"<i>({orig_pages_unprinted} hal asli → {total_unprinted} hal ringkas)</i>\n"
+        f"📚 <b>Total Resi Masuk Hari Ini:</b> <b>{total_all} resi</b>\n"
+        f"{svc_line}\n"
+        f"💡 <b>Fitur Otomatis:</b>\n"
+        f"• Ukuran persis <b>100mm x 150mm</b> (Printer Thermal)\n"
+        f"• Urut otomatis: ⚡ Instant → 🕒 Sameday → 🚚 Reguler\n"
+        f"• Stempel nama barang &amp; qty langsung di bawah resi\n"
+        f"• Mode <b>Ringkas</b> memadatkan resi 1-3 halaman menjadi 1 halaman label saja!\n\n"
+        f"Silakan pilih aksi di bawah ini:"
+    )
+
+    buttons = []
+    if total_unprinted > 0:
+        buttons.append([{"text": f"⚡ Gabung Belum Cetak ({total_unprinted} Hal Ringkas)", "callback_data": "cb_merge_unprinted_compact"}])
+        buttons.append([{"text": f"📑 Gabung Belum Cetak (Semua Hal Valid)", "callback_data": "cb_merge_unprinted_full"}])
+    if total_all > 0:
+        buttons.append([{"text": f"📦 Gabung Semua Resi Hari Ini ({total_all} Resi)", "callback_data": "cb_merge_all_compact"}])
+    if total_unprinted > 0:
+        buttons.append([{"text": "✅ Tandai Semua Sudah Dicetak", "callback_data": "cb_print_mark_done"}])
+    buttons.append([{"text": "🔄 Refresh Antrian", "callback_data": "btn_print_menu"}])
+    if chat_type == "private":
+        buttons.append([{"text": "🔙 Kembali ke Menu Utama", "callback_data": "btn_menu_utama"}])
+
+    return text, {"inline_keyboard": buttons}
 
 
 def get_superadmin_menu_markup() -> Tuple[str, dict]:
@@ -2785,8 +3501,12 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     user_id = from_user.get("id")
     user_name = (from_user.get("first_name", "") + " " + from_user.get("last_name", "")).strip() or "Admin"
 
-    # Verifikasi Otorisasi: Tombol admin hanya bisa diklik oleh user yang sudah terotorisasi / login PIN
-    if not is_user_authorized(user_id):
+    chat_type = chat.get("type", "")
+    is_print_cb = data.startswith(("btn_print_menu", "cb_p150_", "cb_merge_", "cb_print_"))
+
+    # Verifikasi Otorisasi: Tombol admin hanya bisa diklik oleh user yang terotorisasi,
+    # kecuali tombol cetak/gabung resi di grup operasional yang boleh diakses staf/seller.
+    if not is_user_authorized(user_id) and not (is_print_cb and chat_type in ["group", "supergroup"]):
         telegram_client.answer_callback_query(
             cb_id,
             text="🔒 Akses Ditolak: Anda belum login! Silakan ketik PIN Admin di chat terlebih dahulu.",
@@ -2796,8 +3516,103 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
 
     telegram_client.answer_callback_query(cb_id)
 
+    # 0. Fitur Gabung & Cetak Resi 100x150mm (Bisa dari Grup maupun Admin Japri)
+    if data == "btn_print_menu":
+        p_text, p_markup = get_print_queue_menu_markup(chat_type=chat_type)
+        if message.get("reply_markup") and "GABUNG" in (message.get("text") or ""):
+            telegram_client.edit_message_text(chat_id, message_id, p_text, reply_markup=p_markup)
+        else:
+            telegram_client.send_message_with_keyboard(chat_id, p_text, reply_markup=p_markup, parse_mode="HTML")
+        return True, "cb_print_menu"
+
+    elif data.startswith("cb_p150_"):
+        queue_id = data.replace("cb_p150_", "").strip()
+        entry = sheets_manager.get_print_queue_item_by_id(queue_id)
+        if not entry:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Data file resi tersebut tidak ditemukan di antrian cetak.",
+                reply_to_message_id=message_id
+            )
+            return False, "print_item_not_found"
+
+        pdf_bytes, stats = merge_resis_to_single_pdf([entry], compact_one_page=True)
+        if not pdf_bytes:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Gagal mengunduh atau mengonversi resi ke format 100mm x 150mm.",
+                reply_to_message_id=message_id
+            )
+            return False, "single_pdf_failed"
+
+        no_resi_label = entry.get("no_resi") or queue_id
+        out_name = f"Resi_{no_resi_label}_100x150mm.pdf"
+        cap = (
+            f"🖨️ <b>RESI SIAP CETAK (100mm x 150mm)</b>\n"
+            f"📋 <b>Resi:</b> <code>{no_resi_label}</code> | ⚡ <b>{entry.get('layanan', 'REGULER')}</b>\n"
+            f"📦 <b>Produk:</b> {entry.get('items_summary') or '-'}\n"
+            f"📄 <i>Diringkas dari {stats['total_orig_pages']} hal → {stats['total_out_pages']} hal siap thermal print.</i>"
+        )
+        telegram_client.send_document(
+            chat_id, pdf_bytes, out_name, caption=cap,
+            reply_to_message_id=message_id, parse_mode="HTML", mime_type="application/pdf"
+        )
+        return True, "cb_single_p150_sent"
+
+    elif data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full", "cb_merge_all_compact"]:
+        only_unprinted = data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full"]
+        compact_one_page = data != "cb_merge_unprinted_full"
+        entries = sheets_manager.get_print_queue_items(only_unprinted=only_unprinted)
+        if not entries:
+            telegram_client.send_message(
+                chat_id,
+                "ℹ️ Belum ada resi dalam antrian cetak untuk pilihan ini.",
+                reply_to_message_id=message_id
+            )
+            return False, "print_queue_empty"
+
+        pdf_bytes, stats = merge_resis_to_single_pdf(entries, compact_one_page=compact_one_page)
+        if not pdf_bytes:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Gagal menggabungkan resi menjadi file PDF.",
+                reply_to_message_id=message_id
+            )
+            return False, "merge_pdf_failed"
+
+        if only_unprinted:
+            sheets_manager.mark_print_queue_printed([e["queue_id"] for e in entries])
+
+        now_wita = datetime.now(timezone(timedelta(hours=8)))
+        mode_tag = "Ringkas" if compact_one_page else "Lengkap"
+        out_name = f"Resi_Gabungan_{mode_tag}_100x150mm_{now_wita.strftime('%Y%m%d_%H%M')}.pdf"
+        lc = stats.get("layanan_counts", {})
+        lc_parts = [f"{k}: {v}" for k, v in lc.items() if v > 0]
+        cap = (
+            f"🖨️ <b>FILE GABUNGAN RESI SIAP CETAK (100mm x 150mm)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📦 <b>Total Resi Digabung:</b> <b>{stats['total_resi']} resi</b>\n"
+            f"📄 <b>Halaman:</b> {stats['total_orig_pages']} hal asli → <b>{stats['total_out_pages']} halaman cetak</b>\n"
+            f"📐 <b>Ukuran Standar:</b> 100mm x 150mm (Mode {mode_tag})\n"
+            f"🚚 <b>Layanan:</b> {', '.join(lc_parts) or '-'}\n"
+            f"<i>Semua resi sudah diberi stempel produk &amp; diurutkan prioritas (Instant paling atas).</i>"
+        )
+        telegram_client.send_document(
+            chat_id, pdf_bytes, out_name, caption=cap,
+            parse_mode="HTML", mime_type="application/pdf"
+        )
+        return True, "cb_merged_pdf_sent"
+
+    elif data == "cb_print_mark_done":
+        unprinted = sheets_manager.get_print_queue_items(only_unprinted=True)
+        cnt = sheets_manager.mark_print_queue_printed([e["queue_id"] for e in unprinted])
+        p_text, p_markup = get_print_queue_menu_markup(chat_type=chat_type)
+        note = f"✅ <b>{cnt} resi</b> telah ditandai sudah dicetak.\n\n"
+        telegram_client.edit_message_text(chat_id, message_id, note + p_text, reply_markup=p_markup)
+        return True, "cb_print_marked_done"
+
     # 1. Menu Utama
-    if data == "btn_menu_utama":
+    elif data == "btn_menu_utama":
         is_sa = is_superadmin(user_id)
         role_label = "Superadmin (Owner) 👑" if is_sa else "Admin Gudang 🚀"
         dashboard_text = (
@@ -3150,7 +3965,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     if chat_type in ["group", "supergroup"]:
         save_active_group(chat_id, chat_title)
 
-    pesan_seller, media_bytes, media_mime_type = extract_content_from_message(message)
+    pesan_seller, media_bytes, media_mime_type, media_meta = extract_message_media_details(message)
     if not pesan_seller and not media_bytes:
         return False, "no_content", {}
 
@@ -3727,6 +4542,16 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         telegram_client.send_message(chat_id, report_text, reply_to_message_id=message_id, parse_mode="HTML")
         return True, "laporan_sent", {}
 
+    # -------------------------------------------------------------------------
+    # GABUNG & CETAK RESI PDF 100mm x 150mm (Bisa di Grup maupun Chat Pribadi)
+    # -------------------------------------------------------------------------
+    if clean_text in ["/gabung_resi", "/cetak_resi", "/gabung", "gabung resi", "cetak resi", "gabung pdf", "print resi"] or clean_text.startswith(("/gabung_resi", "/cetak_resi")):
+        p_text, p_markup = get_print_queue_menu_markup(chat_type=chat_type)
+        telegram_client.send_message(
+            chat_id, p_text, reply_to_message_id=message_id, reply_markup=p_markup, parse_mode="HTML"
+        )
+        return True, "print_queue_menu_sent", {}
+
     if clean_text.startswith("/stok") or any(k in clean_text for k in ["cek stok", "sisa stok", "lihat stok", "status stok"]):
         query = None
         if clean_text.startswith("/stok"):
@@ -3758,7 +4583,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         "box", "dus", "lusin", "kodi", "resi"
     ])
 
-    if is_greeting_match and not is_order_intent and not media_bytes:
+    if is_greeting_match and not is_order_intent and not media_bytes and not media_meta.get("file_id"):
         help_msg = (
             f"🤖 <b>Halo {user_name}! Kenalkan, aku Tira</b> 👋\n"
             f"<i>AI Asisten Operasional Logistik &amp; Gudang Anda</i>\n"
@@ -3766,11 +4591,14 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             "Aku bertugas mencatat barang keluar dari resi kurir dan orderan seller secara otomatis.\n\n"
             "📋 <b>FITUR YANG BISA ANDA GUNAKAN DI GRUP INI:</b>\n\n"
             "📦 <b>1. Pencatatan Barang Keluar:</b>\n"
-            "• Kirim file <b>PDF Resi</b> atau <b>Foto Resi</b> kurir\n"
+            "• Kirim file <b>PDF Resi</b> (1-3 halaman) atau <b>Foto Resi</b> kurir\n"
+            "• Nama file resi otomatis dibaca bila nama produk tidak tercantum di resi\n"
             "• Ketik order: <i>'Kirim 1 Dephero dan 2 Habbafit'</i>\n"
             "• Ketik kemasan: <i>'Siapin 2 box G-MAX & 1 lusin Bio Binahong'</i>\n"
             "👉 <i>Stok otomatis dipotong &amp; dilindungi Anti-Duplicate Resi!</i>\n\n"
-            "📊 <b>2. Pengecekan Sisa Stok:</b>\n"
+            "🖨️ <b>2. Gabung &amp; Cetak Resi (100mm x 150mm):</b>\n"
+            "• <code>/gabung_resi</code> (Gabung resi jadi 1 file PDF 100x150mm siap thermal print!)\n\n"
+            "📊 <b>3. Pengecekan Sisa Stok:</b>\n"
             "• <code>/stok</code> (Cek seluruh sisa stok barang gudang)\n"
             "• <code>/stok [Nama / SKU]</code> (Cek sisa stok produk tertentu, misal: <code>/stok dephero</code>)\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -3799,7 +4627,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             return False, "duplicate_resi_prevented", {"no_resi": detected_resi}
 
     matched_sku = None
-    if pesan_seller and not media_bytes and not detected_resi and not any(k in clean_text for k in [",", " dan ", "&", "+"]):
+    if pesan_seller and not media_bytes and not media_meta.get("file_id") and not detected_resi and not any(k in clean_text for k in [",", " dan ", "&", "+"]):
         try:
             matched_sku = sheets_manager.search_kamus_alias(pesan_seller)
         except Exception as e:
@@ -3877,21 +4705,43 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         media_mime_type=media_mime_type
     )
 
+    fname_clean = media_meta.get("file_name_clean", "")
+    # Fallback bila AI gagal/kosong, coba cocokkan dari nama file resi ke Kamus Alias
+    if (not ai_result or not ai_result.get("items")) and fname_clean:
+        fb_sku = sheets_manager.search_kamus_alias(fname_clean)
+        if fb_sku:
+            fb_nama = sheets_manager.get_nama_standar_by_sku(fb_sku)
+            fb_qty = extract_qty_from_text(fname_clean, fb_sku)
+            ai_result = {
+                "no_resi": detected_resi or "",
+                "kurir": "",
+                "layanan_pengiriman": "REGULER",
+                "halaman_label": 1,
+                "halaman_produk": 0,
+                "items": [{
+                    "kode_sku": fb_sku,
+                    "nama_standar": fb_nama,
+                    "qty": fb_qty,
+                    "satuan_asli": "pcs",
+                    "nama_asli_seller": fname_clean
+                }]
+            }
+
     if not ai_result or not ai_result.get("items"):
         telegram_client.send_message(
             chat_id,
             "⚠️ Maaf, AI belum berhasil membaca nama produk dari pesan / resi tersebut. "
-            "Pastikan teks atau label produk terbaca jelas.",
+            "Pastikan teks, label produk, atau nama file mencantumkan nama barang dengan jelas.",
             reply_to_message_id=message_id
         )
         return False, "ai_failed", {}
 
     final_no_resi = detected_resi or ai_result.get("no_resi", "").strip()
 
-    # Ekstraksi Layanan & Kurir dari AI dan Rule regex
+    # Ekstraksi Layanan & Kurir dari AI dan Rule regex (termasuk dari nama file)
     ai_layanan = (ai_result.get("layanan_pengiriman") or "").strip().upper()
     ai_kurir = (ai_result.get("kurir") or "").strip()
-    rule_layanan, rule_kurir = detect_shipping_service(pesan_seller)
+    rule_layanan, rule_kurir = detect_shipping_service(f"{pesan_seller} {fname_clean}")
 
     if rule_layanan != "REGULER":
         final_layanan = rule_layanan
@@ -3915,6 +4765,20 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             return False, "duplicate_resi_prevented", {"no_resi": final_no_resi}
 
     items_to_process = ai_result.get("items", [])
+    # Jika AI mengembalikan UNKNOWN semua namun nama file mengandung produk valid di Kamus Alias
+    if items_to_process and all((it.get("kode_sku", "").strip().upper() in ("", "UNKNOWN")) for it in items_to_process) and fname_clean:
+        fb_sku = sheets_manager.search_kamus_alias(fname_clean)
+        if fb_sku:
+            fb_nama = sheets_manager.get_nama_standar_by_sku(fb_sku)
+            fb_qty = extract_qty_from_text(fname_clean, fb_sku)
+            items_to_process = [{
+                "kode_sku": fb_sku,
+                "nama_standar": fb_nama,
+                "qty": fb_qty,
+                "satuan_asli": "pcs",
+                "nama_asli_seller": fname_clean
+            }]
+
     processed_items = []
     unknown_items = []
 
@@ -3923,7 +4787,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         nama_standar = item.get("nama_standar", "").strip()
         qty_pcs = item.get("qty", 1)
         satuan_asli = item.get("satuan_asli", "pcs")
-        nama_asli_seller = item.get("nama_asli_seller", "").strip() or pesan_seller
+        nama_asli_seller = item.get("nama_asli_seller", "").strip() or fname_clean or pesan_seller
 
         if kode_sku == "UNKNOWN" or not kode_sku:
             unknown_items.append(nama_asli_seller or "Produk Tidak Dikenal")
@@ -3975,7 +4839,34 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         telegram_client.send_message(chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML")
         return False, "sku_unknown", {"unknown": unknown_items}
 
-    is_resi = bool(final_no_resi or media_bytes)
+    # Simpan ke Antrian_Cetak apabila berupa file PDF/Gambar resi agar siap digabung 100x150mm
+    queue_id: Optional[str] = None
+    try:
+        ai_label_page = int(ai_result.get("halaman_label") or 1)
+    except (ValueError, TypeError):
+        ai_label_page = 1
+    try:
+        ai_product_page = int(ai_result.get("halaman_produk") or 1)
+    except (ValueError, TypeError):
+        ai_product_page = 1
+
+    if media_meta.get("file_id") and processed_items:
+        items_summary_str = ", ".join(f"{p['qty']}x {p['nama']}" for p in processed_items)
+        queue_id = sheets_manager.add_print_queue_item(
+            chat_id=chat_id,
+            pengirim=user_name,
+            file_id=media_meta["file_id"],
+            mime_type=media_meta.get("mime_type", "application/pdf"),
+            file_name=media_meta.get("file_name", ""),
+            no_resi=final_no_resi,
+            layanan=final_layanan,
+            kurir=final_kurir,
+            items_summary=items_summary_str,
+            jml_halaman=media_meta.get("page_count", 1),
+            halaman_label=ai_label_page
+        )
+
+    is_resi = bool(final_no_resi or media_bytes or media_meta.get("file_id"))
     header_title = "📄 <b>BARANG KELUAR (RESI TERVERIFIKASI):</b>" if is_resi else "🤖 <b>BARANG KELUAR (GEMINI AI):</b>"
 
     lines = [
@@ -3990,6 +4881,11 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
 
     if final_no_resi:
         lines.append(f"📋 <b>No. Resi:</b> <code>{final_no_resi}</code>")
+    if media_meta.get("file_name"):
+        lines.append(f"📁 <b>File:</b> <code>{media_meta['file_name']}</code>")
+    if media_meta.get("is_pdf") and media_meta.get("page_count", 1) > 1:
+        prod_src = f"Hal {ai_product_page}" if ai_product_page > 0 else "Nama File"
+        lines.append(f"📑 <b>Info PDF:</b> {media_meta['page_count']} halaman (Label: Hal {ai_label_page} | Produk: {prod_src})")
     lines.append(f"👤 <b>Diproses oleh:</b> {user_name}\n")
 
     if len(processed_items) == 1:
@@ -4024,9 +4920,20 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     if now_wita.hour >= 18 or now_wita.hour < 8:
         lines.append("🌙 <i>Catatan: Resi diterima di luar jam operasional (tutup 18:00 WITA). Paket dijadwalkan dipacking pada kloter pagi besok (mulai 08:00 WITA / 07:00 WIB).</i>")
 
+    resi_markup = None
+    if queue_id:
+        resi_markup = {
+            "inline_keyboard": [[
+                {"text": "🖨️ Cetak 100x150mm (1 Hal)", "callback_data": f"cb_p150_{queue_id}"},
+                {"text": "📚 Gabung Resi Hari Ini", "callback_data": "btn_print_menu"}
+            ]]
+        }
+
     telegram_msg = "\n".join(lines)
-    telegram_client.send_message(chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML")
-    return True, "multi_item_outflow", {"items": processed_items, "no_resi": final_no_resi}
+    telegram_client.send_message(
+        chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML", reply_markup=resi_markup
+    )
+    return True, "multi_item_outflow", {"items": processed_items, "no_resi": final_no_resi, "queue_id": queue_id}
 
 
 # =============================================================================
@@ -4049,6 +4956,8 @@ def health_check():
             "Broadcast Notifikasi Restok Otomatis ke Grup",
             "Anti-Duplicate Resi",
             "Multi-Item dalam 1 Resi",
+            "Ekstraksi Nama File & Multi-Halaman Resi",
+            "Gabung & Cetak Resi PDF Standar 100mm x 150mm",
             "Ekspor Laporan Excel (.xlsx)"
         ],
         "web_panel": f"{WEB_APP_URL}",
