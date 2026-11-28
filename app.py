@@ -912,8 +912,13 @@ class TelegramClient:
         }
         try:
             resp = self.session.post(endpoint, json=payload, timeout=8)
-            return bool(resp.json().get("ok"))
-        except Exception:
+            data = resp.json()
+            if not data.get("ok"):
+                logger.warning(f"Telegram setMessageReaction gagal (pastikan bot adalah Admin di grup): {data}")
+                return False
+            return True
+        except Exception as e:
+            logger.warning(f"setMessageReaction error: {e}")
             return False
 
     def send_document(
@@ -3990,7 +3995,8 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         )
         return False, "callback_unauthorized"
 
-    telegram_client.answer_callback_query(cb_id)
+    if not data.startswith("cb_tgl_print_"):
+        telegram_client.answer_callback_query(cb_id)
 
     # 0. Fitur Gabung & Cetak Resi 100x150mm (Bisa dari Grup maupun Admin Japri)
     if data == "btn_print_menu":
@@ -4036,6 +4042,8 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         sheets_manager.mark_print_queue_printed([queue_id], printed_by=user_name, status="TERCETAK")
         entry["chat_id"] = str(chat_id)
         entry["bot_msg_id"] = message_id
+        if not entry.get("orig_msg_id"):
+            entry["orig_msg_id"] = (message.get("reply_to_message") or {}).get("message_id")
         sync_print_status_in_chats([entry], is_printed=True, actor_name=user_name)
         return True, "cb_single_p150_sent"
 
@@ -4043,11 +4051,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         queue_id = data.replace("cb_tgl_print_", "").strip()
         entry = sheets_manager.get_print_queue_item_by_id(queue_id)
         if not entry:
-            telegram_client.send_message(
-                chat_id,
-                "⚠️ Data resi tersebut tidak ditemukan di antrian cetak.",
-                reply_to_message_id=message_id
-            )
+            telegram_client.answer_callback_query(cb_id, text="⚠️ Data resi tidak ditemukan di antrian.", show_alert=True)
             return False, "toggle_print_not_found"
 
         new_is_printed = entry.get("status_cetak") != "TERCETAK"
@@ -4063,12 +4067,20 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             message_id,
             reply_markup=build_resi_action_markup(queue_id, is_printed=new_is_printed, printed_note=note)
         )
-        if entry.get("orig_msg_id"):
-            telegram_client.set_message_reaction(
+        orig_mid = entry.get("orig_msg_id") or (message.get("reply_to_message") or {}).get("message_id")
+        react_ok = True
+        if orig_mid:
+            react_ok = telegram_client.set_message_reaction(
                 chat_id,
-                int(entry["orig_msg_id"]),
+                int(orig_mid),
                 emoji="👍" if new_is_printed else None
             )
+        toast_txt = (
+            "✅ Resi ditandai SUDAH DICETAK!"
+            if (new_is_printed and react_ok)
+            else ("✅ Ditandai SUDAH DICETAK! (Jadikan bot Admin grup agar emoji 👍 muncul di PDF)" if new_is_printed else "⏳ Dikembalikan ke status BELUM DICETAK.")
+        )
+        telegram_client.answer_callback_query(cb_id, text=toast_txt, show_alert=False)
         return True, "cb_tgl_print_updated"
 
     elif data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full", "cb_merge_all_compact"]:
@@ -4124,7 +4136,10 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         if unprinted:
             sync_print_status_in_chats(unprinted, is_printed=True, actor_name=user_name)
         p_text, p_markup = get_print_queue_menu_markup(chat_type=chat_type)
-        note = f"✅ <b>{cnt} resi</b> telah ditandai sudah dicetak (tombol &amp; tanda 👍 di grup diperbarui).\n\n"
+        if cnt > 0:
+            note = f"✅ <b>{cnt} resi</b> telah ditandai sudah dicetak (tombol status &amp; tanda 👍 diperbarui).\n\n"
+        else:
+            note = "ℹ️ <i>Seluruh resi yang ada saat ini sudah berstatus <b>SUDAH DICETAK</b> sebelumnya.</i>\n\n"
         telegram_client.edit_message_text(chat_id, message_id, note + p_text, reply_markup=p_markup)
         return True, "cb_print_marked_done"
 
