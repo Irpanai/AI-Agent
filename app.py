@@ -1169,7 +1169,7 @@ def detect_best_label_page_index(reader: pypdf.PdfReader, ai_label_page: Optiona
     if total <= 1:
         return 0
 
-    valid_indices = [i for i, p in enumerate(reader.pages) if is_pdf_page_meaningful(p)]
+    valid_indices = [i for i, p in enumerate(reader.pages) if is_pdf_page_meaningful(p, page_idx=i)]
     if not valid_indices:
         return 0
     if len(valid_indices) == 1:
@@ -1288,16 +1288,147 @@ def _draw_warehouse_stamp_on_canvas(
         c.drawString(2.5 * mm, 2.0 * mm, meta_wrapped[0])
 
 
+_PHONE_REDACTION_PATTERNS = [
+    re.compile(r'(?<!\d)(?:\+?62[\s\-]*8|08)[\d\*\s\-]{7,14}[\d\*](?!\d)'),
+    re.compile(r'(?i)(?:no\.?\s*hp|hp|telp|telepon|phone|wa|whatsapp)\s*[:.]?\s*(\+?[\d\*\-\s]{9,17})'),
+]
+
+
+def _mult_pdf_matrix(m1: List[float], m2: List[float]) -> List[float]:
+    """Mengalikan 2 matriks transformasi PDF 2D [a, b, c, d, e, f] (row-vector)."""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return [
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        e1 * a2 + f1 * c2 + e2,
+        e1 * b2 + f1 * d2 + f2,
+    ]
+
+
+def _apply_pdf_matrix(x: float, y: float, m: List[float]) -> Tuple[float, float]:
+    """Menerapkan matriks 2D [a, b, c, d, e, f] ke titik (x, y)."""
+    a, b, c, d, e, f = m
+    return a * x + c * y + e, b * x + d * y + f
+
+
+def find_phone_redaction_boxes(page: Any) -> List[Tuple[float, float, float, float]]:
+    """
+    Mendeteksi posisi koordinat (x, y, w, h) seluruh nomor HP/telepon pada halaman PDF
+    (mendukung teks horizontal, terotasi 90/180/270 derajat, maupun terpecah antar-span)
+    agar dapat ditutupi rapi saat dicetak ke stiker 100mm x 150mm.
+    """
+    spans: List[Tuple[str, List[float], float]] = []
+
+    def _visitor(text, cm, tm, font_dict, font_size):
+        if not text:
+            return
+        try:
+            M = _mult_pdf_matrix(list(tm), list(cm))
+            fs = float(font_size or 10.0)
+            spans.append((text, M, fs))
+        except Exception:
+            pass
+
+    try:
+        page.extract_text(visitor_text=_visitor)
+    except Exception as e:
+        logger.debug(f"visitor_text gagal: {e}")
+        return []
+
+    # Gabungkan span berurutan yang berada pada baseline sama bila terpecah (misal '62851' + '56767900')
+    merged_spans: List[Tuple[str, List[float], float]] = []
+    for txt, M, fs in spans:
+        clean_t = txt.rstrip("\r\n")
+        if not clean_t:
+            continue
+        if merged_spans and "\n" not in clean_t:
+            prev_t, prev_M, prev_fs = merged_spans[-1]
+            if "\n" not in prev_t and abs(prev_fs - fs) < 1.0:
+                same_dir = (
+                    abs(prev_M[0] - M[0]) < 1e-2
+                    and abs(prev_M[1] - M[1]) < 1e-2
+                    and abs(prev_M[2] - M[2]) < 1e-2
+                    and abs(prev_M[3] - M[3]) < 1e-2
+                )
+                if same_dir:
+                    prev_end_x, prev_end_y = _apply_pdf_matrix(len(prev_t) * 0.56 * prev_fs, 0.0, prev_M)
+                    cur_start_x, cur_start_y = _apply_pdf_matrix(0.0, 0.0, M)
+                    dist_xy = ((cur_start_x - prev_end_x) ** 2 + (cur_start_y - prev_end_y) ** 2) ** 0.5
+                    eff_fs = max(1.0, fs * (prev_M[0] ** 2 + prev_M[1] ** 2) ** 0.5)
+                    if dist_xy <= 2.2 * eff_fs:
+                        merged_spans[-1] = (prev_t + clean_t, prev_M, prev_fs)
+                        continue
+        merged_spans.append((clean_t, M, fs))
+
+    boxes: List[Tuple[float, float, float, float]] = []
+    for text_block, M, fs in merged_spans:
+        for line in text_block.splitlines():
+            if not line.strip():
+                continue
+            raw_matches: List[Tuple[int, int]] = []
+            for rx in _PHONE_REDACTION_PATTERNS:
+                for m in rx.finditer(line):
+                    grp = 1 if rx.groups >= 1 else 0
+                    s_idx, e_idx = m.span(grp)
+                    sub = line[s_idx:e_idx].strip()
+                    if not sub:
+                        continue
+                    e_idx = s_idx + len(line[s_idx:e_idx].rstrip())
+                    alnum_cnt = len(re.sub(r'[^0-9\*]', '', sub))
+                    if alnum_cnt >= 9:
+                        raw_matches.append((s_idx, e_idx))
+
+            if not raw_matches:
+                continue
+
+            # Deduplikasi interval tumpang-tindih agar 1 nomor HP tidak diproses dua kali
+            raw_matches.sort()
+            deduped: List[Tuple[int, int]] = []
+            for s_idx, e_idx in raw_matches:
+                if deduped and s_idx <= deduped[-1][1]:
+                    deduped[-1] = (deduped[-1][0], max(deduped[-1][1], e_idx))
+                else:
+                    deduped.append((s_idx, e_idx))
+
+            for s_idx, e_idx in deduped:
+                x0 = max(0.0, s_idx * 0.50 * fs - 0.25 * fs)
+                x1 = (e_idx * 0.63 * fs) + 0.45 * fs
+                y0 = -0.32 * fs
+                y1 = 1.00 * fs
+                corners = [
+                    _apply_pdf_matrix(x0, y0, M),
+                    _apply_pdf_matrix(x1, y0, M),
+                    _apply_pdf_matrix(x1, y1, M),
+                    _apply_pdf_matrix(x0, y1, M),
+                ]
+                xs = [p[0] for p in corners]
+                ys = [p[1] for p in corners]
+                boxes.append((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)))
+
+    return boxes
+
+
 def create_stamp_overlay_pdf(
     items_summary: str,
     layanan: str,
     no_resi: str,
     file_name: str,
-    page_info: str = ""
+    page_info: str = "",
+    redaction_boxes: Optional[List[Tuple[float, float, float, float]]] = None
 ) -> bytes:
-    """Membuat PDF overlay 1 halaman ukuran 100mm x 150mm berisi stempel info produk."""
+    """
+    Membuat PDF overlay 1 halaman ukuran 100mm x 150mm berisi penutup privasi nomor HP (bila ada)
+    serta stempel info produk gudang di bagian bawah.
+    """
     buf = io.BytesIO()
     c = rl_canvas.Canvas(buf, pagesize=(LABEL_WIDTH_PT, LABEL_HEIGHT_PT))
+    if redaction_boxes:
+        c.setFillColorRGB(1, 1, 1)
+        for rx, ry, rw, rh in redaction_boxes:
+            c.rect(rx, ry, rw, rh, stroke=0, fill=1)
     _draw_warehouse_stamp_on_canvas(c, items_summary, layanan, no_resi, file_name, page_info=page_info)
     c.showPage()
     c.save()
@@ -1311,11 +1442,12 @@ def build_100x150_pages_from_pdf(
     no_resi: str = "",
     file_name: str = "",
     compact_one_page: bool = True,
-    ai_label_page: Optional[int] = None
+    ai_label_page: Optional[int] = None,
+    mask_phone_numbers: bool = True
 ) -> Tuple[List[Any], int, int]:
     """
     Mengonversi file PDF resi (1-3+ halaman) menjadi daftar halaman ukuran standar
-    100mm x 150mm lengkap dengan stempel info produk & layanan di bagian bawah.
+    100mm x 150mm, menutup nomor HP bila ada, dan memberi stempel info produk di bagian bawah.
     """
     reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
     orig_count = len(reader.pages)
@@ -1354,13 +1486,31 @@ def build_100x150_pages_from_pdf(
         tx = (LABEL_WIDTH_PT - src_w * scale) / 2.0 - src_left * scale
         ty = bottom_reserved + (avail_h - src_h * scale) / 2.0 - src_bottom * scale
 
+        dest_redaction_boxes: List[Tuple[float, float, float, float]] = []
+        if mask_phone_numbers:
+            src_boxes = find_phone_redaction_boxes(src_page)
+            for bx, by, bw, bh in src_boxes:
+                dest_redaction_boxes.append((
+                    bx * scale + tx,
+                    by * scale + ty,
+                    bw * scale,
+                    bh * scale
+                ))
+
         tmp_writer = pypdf.PdfWriter()
         dest_page = tmp_writer.add_blank_page(width=LABEL_WIDTH_PT, height=LABEL_HEIGHT_PT)
         op = pypdf.Transformation().scale(scale, scale).translate(tx, ty)
         dest_page.merge_transformed_page(src_page, op)
 
         p_info = f"Hal {idx + 1}/{orig_count}" if orig_count > 1 else ""
-        stamp_bytes = create_stamp_overlay_pdf(items_summary, layanan, no_resi, file_name, page_info=p_info)
+        stamp_bytes = create_stamp_overlay_pdf(
+            items_summary,
+            layanan,
+            no_resi,
+            file_name,
+            page_info=p_info,
+            redaction_boxes=dest_redaction_boxes
+        )
         stamp_reader = pypdf.PdfReader(io.BytesIO(stamp_bytes))
         dest_page.merge_page(stamp_reader.pages[0])
         out_pages.append(dest_page)
@@ -3458,7 +3608,8 @@ def get_print_queue_menu_markup(chat_type: str = "private") -> Tuple[str, dict]:
         f"• Ukuran persis <b>100mm x 150mm</b> (Printer Thermal)\n"
         f"• Urut otomatis: ⚡ Instant → 🕒 Sameday → 🚚 Reguler\n"
         f"• Stempel nama barang &amp; qty langsung di bawah resi\n"
-        f"• Mode <b>Ringkas</b> memadatkan resi 1-3 halaman menjadi 1 halaman label saja!\n\n"
+        f"• Mode <b>Ringkas</b> memadatkan resi 1-3 halaman menjadi 1 halaman label saja!\n"
+        f"• Privasi: No. HP pada resi PDF otomatis ditutupi saat dicetak 🔒\n\n"
         f"Silakan pilih aksi di bawah ini:"
     )
 
@@ -3876,7 +4027,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             f"🖨️ <b>RESI SIAP CETAK (100mm x 150mm)</b>\n"
             f"📋 <b>Resi:</b> <code>{no_resi_label}</code> | ⚡ <b>{entry.get('layanan', 'REGULER')}</b>\n"
             f"📦 <b>Produk:</b> {entry.get('items_summary') or '-'}\n"
-            f"📄 <i>Diringkas dari {stats['total_orig_pages']} hal → {stats['total_out_pages']} hal siap thermal print.</i>"
+            f"📄 <i>Diringkas dari {stats['total_orig_pages']} hal → {stats['total_out_pages']} hal • No. HP otomatis ditutupi 🔒.</i>"
         )
         telegram_client.send_document(
             chat_id, pdf_bytes, out_name, caption=cap,
@@ -3957,7 +4108,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             f"📄 <b>Halaman:</b> {stats['total_orig_pages']} hal asli → <b>{stats['total_out_pages']} halaman cetak</b>\n"
             f"📐 <b>Ukuran Standar:</b> 100mm x 150mm (Mode {mode_tag})\n"
             f"🚚 <b>Layanan:</b> {', '.join(lc_parts) or '-'}\n"
-            f"<i>Semua resi sudah diberi stempel produk &amp; diurutkan prioritas (Instant paling atas).</i>"
+            f"<i>Semua resi sudah diberi stempel produk, No. HP ditutupi 🔒, &amp; diurutkan prioritas.</i>"
         )
         telegram_client.send_document(
             chat_id, pdf_bytes, out_name, caption=cap,
