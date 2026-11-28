@@ -921,6 +921,64 @@ class TelegramClient:
             logger.warning(f"setMessageReaction error: {e}")
             return False
 
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> bool:
+        """Menampilkan indikator progres native di header chat Telegram ('mengetik...' / 'mengirim dokumen...')."""
+        if not self.token or not chat_id:
+            return False
+        endpoint = f"{self.api_url}/sendChatAction"
+        try:
+            resp = self.session.post(
+                endpoint,
+                json={"chat_id": chat_id, "action": action},
+                timeout=5
+            )
+            return bool(resp.json().get("ok"))
+        except Exception:
+            return False
+
+    def delete_message(self, chat_id: int, message_id: Optional[int]) -> bool:
+        """Menghapus pesan sementara (seperti pesan loading) setelah hasil akhir terkirim."""
+        if not self.token or not chat_id or not message_id:
+            return False
+        endpoint = f"{self.api_url}/deleteMessage"
+        try:
+            resp = self.session.post(
+                endpoint,
+                json={"chat_id": chat_id, "message_id": int(message_id)},
+                timeout=8
+            )
+            return bool(resp.json().get("ok"))
+        except Exception:
+            return False
+
+    def send_or_edit_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: Optional[int] = None,
+        loading_msg_id: Optional[int] = None,
+        parse_mode: Optional[str] = "HTML",
+        reply_markup: Optional[dict] = None
+    ) -> Optional[int]:
+        """Mengubah pesan loading in-place menjadi hasil akhir, atau mengirim pesan baru bila gagal."""
+        if loading_msg_id:
+            ok = self.edit_message_text(
+                chat_id,
+                int(loading_msg_id),
+                text,
+                reply_markup=reply_markup,
+                parse_mode=parse_mode
+            )
+            if ok:
+                return int(loading_msg_id)
+        return self.send_message_returning_id(
+            chat_id,
+            text,
+            reply_to_message_id=reply_to_message_id,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup
+        )
+
     def send_document(
         self,
         chat_id: int,
@@ -4133,7 +4191,31 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         return False, "callback_unauthorized"
 
     if not data.startswith("cb_tgl_print_"):
-        telegram_client.answer_callback_query(cb_id)
+        toast_map = {
+            "cb_p150_": "⏳ Menyiapkan PDF resi 100x150mm...",
+            "cb_merge_": "⏳ Menggabungkan resi ke PDF 100x150mm...",
+            "btn_export": "⏳ Menyiapkan laporan Excel...",
+            "do_restok_": "⏳ Memperbarui stok...",
+            "do_opname_": "⏳ Menyimpan stock opname...",
+            "cb_print_mark_done": "⏳ Memperbarui status cetak...",
+            "btn_print_menu": "⏳ Memuat antrian cetak...",
+            "btn_leaderboard": "⏳ Memuat leaderboard...",
+            "btn_seller_detail": "⏳ Memuat rincian seller...",
+            "btn_stok_p": "⏳ Memuat katalog stok...",
+            "btn_restok_menu": "⏳ Memuat daftar produk...",
+            "btn_opname_menu": "⏳ Memuat daftar opname...",
+        }
+        toast_text = None
+        for prefix, msg_txt in toast_map.items():
+            if data.startswith(prefix):
+                toast_text = msg_txt
+                break
+        telegram_client.answer_callback_query(cb_id, text=toast_text)
+
+    if data.startswith(("cb_p150_", "cb_merge_", "btn_export")):
+        telegram_client.send_chat_action(chat_id, "upload_document")
+    else:
+        telegram_client.send_chat_action(chat_id, "typing")
 
     # 0. Fitur Gabung & Cetak Resi 100x150mm (Bisa dari Grup maupun Admin Japri)
     if data == "btn_print_menu":
@@ -4146,21 +4228,29 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
 
     elif data.startswith("cb_p150_"):
         queue_id = data.replace("cb_p150_", "").strip()
+        loading_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Sedang memproses &amp; mengonversi resi ke ukuran 100mm x 150mm...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
         entry = sheets_manager.get_print_queue_item_by_id(queue_id)
         if not entry:
-            telegram_client.send_message(
+            telegram_client.send_or_edit_message(
                 chat_id,
                 "⚠️ Data file resi tersebut tidak ditemukan di antrian cetak.",
-                reply_to_message_id=message_id
+                reply_to_message_id=message_id,
+                loading_msg_id=loading_id
             )
             return False, "print_item_not_found"
 
         pdf_bytes, stats = merge_resis_to_single_pdf([entry], compact_one_page=True)
         if not pdf_bytes:
-            telegram_client.send_message(
+            telegram_client.send_or_edit_message(
                 chat_id,
                 "⚠️ Gagal mengunduh atau mengonversi resi ke format 100mm x 150mm.",
-                reply_to_message_id=message_id
+                reply_to_message_id=message_id,
+                loading_msg_id=loading_id
             )
             return False, "single_pdf_failed"
 
@@ -4176,6 +4266,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             chat_id, pdf_bytes, out_name, caption=cap,
             reply_to_message_id=message_id, parse_mode="HTML", mime_type="application/pdf"
         )
+        telegram_client.delete_message(chat_id, loading_id)
         sheets_manager.mark_print_queue_printed([queue_id], printed_by=user_name, status="TERCETAK")
         entry["chat_id"] = str(chat_id)
         entry["bot_msg_id"] = message_id
@@ -4223,12 +4314,19 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     elif data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full", "cb_merge_all_compact"]:
         only_unprinted = data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full"]
         compact_one_page = data != "cb_merge_unprinted_full"
+        loading_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Sedang memeriksa antrian, mengunduh resi, menutup No. HP, &amp; menggabungkan ke PDF 100mm x 150mm...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
         entries = sheets_manager.get_print_queue_items(only_unprinted=only_unprinted)
         if not entries:
-            telegram_client.send_message(
+            telegram_client.send_or_edit_message(
                 chat_id,
                 "ℹ️ Belum ada resi dalam antrian cetak untuk pilihan ini.",
-                reply_to_message_id=message_id
+                reply_to_message_id=message_id,
+                loading_msg_id=loading_id
             )
             return False, "print_queue_empty"
 
@@ -4238,10 +4336,11 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
 
         pdf_bytes, stats = merge_resis_to_single_pdf(entries, compact_one_page=compact_one_page)
         if not pdf_bytes:
-            telegram_client.send_message(
+            telegram_client.send_or_edit_message(
                 chat_id,
                 "⚠️ Gagal menggabungkan resi menjadi file PDF.",
-                reply_to_message_id=message_id
+                reply_to_message_id=message_id,
+                loading_msg_id=loading_id
             )
             return False, "merge_pdf_failed"
 
@@ -4263,6 +4362,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             chat_id, pdf_bytes, out_name, caption=cap,
             parse_mode="HTML", mime_type="application/pdf"
         )
+        telegram_client.delete_message(chat_id, loading_id)
         if only_unprinted:
             sync_print_status_in_chats(entries, is_printed=True, actor_name=user_name)
         return True, "cb_merged_pdf_sent"
@@ -4454,6 +4554,11 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
 
     # 11. Unduh File Excel Langsung ke Chat
     elif data == "btn_export":
+        loading_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Sedang membuat dokumen Excel laporan gudang (.xlsx)...</i>",
+            parse_mode="HTML"
+        )
         excel_bytes, filename, total_keluar, total_masuk, total_baris = sheets_manager.export_excel_bytes()
         caption = (
             f"📊 <b>DOKUMEN LAPORAN GUDANG SIAP!</b>\n"
@@ -4461,6 +4566,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             f"<i>File Excel terlampir siap dibuka langsung di HP / Komputer.</i>"
         )
         telegram_client.send_document(chat_id, excel_bytes, filename, caption=caption, parse_mode="HTML")
+        telegram_client.delete_message(chat_id, loading_id)
         return True, "cb_export_sent"
 
     # 12. Menu Khusus Superadmin (Kelola Admin & Keamanan)
@@ -4634,8 +4740,21 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     if chat_type in ["group", "supergroup"]:
         save_active_group(chat_id, chat_title)
 
+    telegram_client.send_chat_action(chat_id, "typing")
+    loading_msg_id: Optional[int] = None
+    has_media_payload = bool(message.get("document") or message.get("photo"))
+    if has_media_payload and (chat_type in ["group", "supergroup"] or is_user_authorized(user_id)):
+        loading_msg_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Sedang mengunduh &amp; membaca resi...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
+
     pesan_seller, media_bytes, media_mime_type, media_meta = extract_message_media_details(message)
     if not pesan_seller and not media_bytes:
+        if loading_msg_id:
+            telegram_client.delete_message(chat_id, loading_msg_id)
         return False, "no_content", {}
 
     clean_text = pesan_seller.strip().lower()
@@ -4656,7 +4775,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             "Perintah ini merupakan fitur internal yang hanya dapat diakses oleh Admin yang memiliki otorisasi di chat pribadi.\n\n"
             "<i>Di grup ini, Anda dapat mengecek stok barang dengan <code>/stok</code> atau mengirim resi pesanan kurir.</i>"
         )
-        telegram_client.send_message(chat_id, warning_grup, reply_to_message_id=message_id, parse_mode="HTML")
+        telegram_client.send_or_edit_message(
+            chat_id, warning_grup, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
         return False, "admin_action_blocked_in_group", {}
 
     # -------------------------------------------------------------------------
@@ -5164,7 +5285,8 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             )
             return False, "export_not_in_private", {}
 
-        telegram_client.send_message(
+        telegram_client.send_chat_action(chat_id, "upload_document")
+        exp_loading_id = telegram_client.send_message_returning_id(
             chat_id,
             "⏳ <i>Sedang menyiapkan dokumen Excel laporan gudang terbaru dari Google Sheets...</i>",
             reply_to_message_id=message_id,
@@ -5191,13 +5313,16 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
                 reply_to_message_id=message_id,
                 parse_mode="HTML"
             )
+            telegram_client.delete_message(chat_id, exp_loading_id)
             return success, "excel_exported", {}
         except Exception as e:
             logger.error(f"Gagal generate laporan Excel: {e}")
-            telegram_client.send_message(
+            telegram_client.send_or_edit_message(
                 chat_id,
                 f"⚠️ Gagal membuat file Excel: {e}",
-                reply_to_message_id=message_id
+                reply_to_message_id=message_id,
+                loading_msg_id=exp_loading_id,
+                parse_mode=None
             )
             return False, "excel_error", {}
 
@@ -5303,13 +5428,22 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "💡 <i>Terhubung langsung ke Google Sheets secara real-time.</i>"
         )
-        telegram_client.send_message(chat_id, help_msg, reply_to_message_id=message_id, parse_mode="HTML")
+        telegram_client.send_or_edit_message(
+            chat_id, help_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
         return True, "greeting_and_docs_sent", {}
 
     # -------------------------------------------------------------------------
     # PROSES BARANG KELUAR: CEK RESI GANDA, MULTI-ITEM, KONVERSI KEMASAN
     # -------------------------------------------------------------------------
     logger.info(f"Memproses orderan / resi barang keluar: '{pesan_seller[:80]}' (media={bool(media_bytes)})")
+    if not loading_msg_id:
+        loading_msg_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Sedang memproses orderan &amp; mengecek stok...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
 
     detected_resi = extract_no_resi_from_text(pesan_seller)
 
@@ -5321,7 +5455,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
                 f"hari ini pukul {dup_info['jam']} oleh {dup_info['pengirim']}!\n\n"
                 f"Stok <b>TIDAK</b> dipotong dua kali."
             )
-            telegram_client.send_message(chat_id, dup_msg, reply_to_message_id=message_id, parse_mode="HTML")
+            telegram_client.send_or_edit_message(
+                chat_id, dup_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+            )
             logger.info(f"Resi ditolak (DUPLIKAT): {detected_resi}")
             return False, "duplicate_resi_prevented", {"no_resi": detected_resi}
 
@@ -5381,7 +5517,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             lines.append("🌙 <i>Catatan: Order diterima di luar jam operasional (tutup 18:00 WITA). Paket dijadwalkan dipacking pada kloter pagi besok (mulai 08:00 WITA / 07:00 WIB).</i>")
 
         telegram_msg = "\n".join(lines)
-        telegram_client.send_message(chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML")
+        telegram_client.send_or_edit_message(
+            chat_id, telegram_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
         return True, "kamus_outflow", {"sku": matched_sku, "qty": qty_keluar, "layanan": layanan}
 
     # PROSES VIA AI GEMINI
@@ -5390,10 +5528,12 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         daftar_master_sku = sheets_manager.get_master_barang_reference()
     except Exception as e:
         logger.error(f"Gagal membaca Master_Barang: {e}")
-        telegram_client.send_message(
+        telegram_client.send_or_edit_message(
             chat_id,
             "⚠️ Gagal mengambil referensi Master_Barang dari Google Sheets.",
-            reply_to_message_id=message_id
+            reply_to_message_id=message_id,
+            loading_msg_id=loading_msg_id,
+            parse_mode=None
         )
         return False, "master_error", {}
 
@@ -5427,11 +5567,13 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             }
 
     if not ai_result or not ai_result.get("items"):
-        telegram_client.send_message(
+        telegram_client.send_or_edit_message(
             chat_id,
             "⚠️ Maaf, AI belum berhasil membaca nama produk dari pesan / resi tersebut. "
             "Pastikan teks, label produk, atau nama file mencantumkan nama barang dengan jelas.",
-            reply_to_message_id=message_id
+            reply_to_message_id=message_id,
+            loading_msg_id=loading_msg_id,
+            parse_mode=None
         )
         return False, "ai_failed", {}
 
@@ -5459,7 +5601,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
                 f"hari ini pukul {dup_info['jam']} oleh {dup_info['pengirim']}!\n\n"
                 f"Stok <b>TIDAK</b> dipotong dua kali."
             )
-            telegram_client.send_message(chat_id, dup_msg, reply_to_message_id=message_id, parse_mode="HTML")
+            telegram_client.send_or_edit_message(
+                chat_id, dup_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+            )
             logger.info(f"Resi ditolak (DUPLIKAT via AI): {final_no_resi}")
             return False, "duplicate_resi_prevented", {"no_resi": final_no_resi}
 
@@ -5553,7 +5697,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             f"<code>\"{', '.join(unknown_items)[:120]}\"</code>\n\n"
             f"Silakan periksa apakah barang sudah terdaftar di Tab Master_Barang."
         )
-        telegram_client.send_message(chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML")
+        telegram_client.send_or_edit_message(
+            chat_id, telegram_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
         return False, "sku_unknown", {"unknown": unknown_items}
 
     # Siapkan Queue_ID lebih awal jika berupa file PDF/Gambar resi agar balasan langsung menyertakan tombol status cetak
@@ -5628,8 +5774,8 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     resi_markup = build_resi_action_markup(queue_id, is_printed=False) if queue_id else None
 
     telegram_msg = "\n".join(lines)
-    bot_msg_id = telegram_client.send_message_returning_id(
-        chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML", reply_markup=resi_markup
+    bot_msg_id = telegram_client.send_or_edit_message(
+        chat_id, telegram_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML", reply_markup=resi_markup
     )
 
     if has_printable_media and queue_id:
