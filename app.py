@@ -702,18 +702,18 @@ class TelegramClient:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
-    def send_message(
+    def _send_message_raw(
         self,
         chat_id: int,
         text: str,
         reply_to_message_id: Optional[int] = None,
         parse_mode: Optional[str] = None,
         reply_markup: Optional[dict] = None
-    ) -> bool:
-        """Mengirim pesan teks ke chat atau grup Telegram."""
+    ) -> Optional[dict]:
+        """Mengirim pesan teks ke Telegram dan mengembalikan payload respons JSON."""
         if not self.token:
             logger.error("Telegram token belum dikonfigurasi.")
-            return False
+            return None
 
         endpoint = f"{self.api_url}/sendMessage"
         payload: Dict[str, Any] = {
@@ -733,13 +733,50 @@ class TelegramClient:
                 data = response.json()
                 if not data.get("ok"):
                     logger.error(f"Telegram API gagal mengirim pesan: {data}")
-                    return False
-                return True
+                    return None
+                return data
             except requests.RequestException as e:
                 logger.warning(f"Telegram sendMessage attempt {attempt} error: {e}")
                 time.sleep(1.0)
 
-        return False
+        return None
+
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: Optional[int] = None,
+        parse_mode: Optional[str] = None,
+        reply_markup: Optional[dict] = None
+    ) -> bool:
+        """Mengirim pesan teks ke chat atau grup Telegram."""
+        return self._send_message_raw(
+            chat_id,
+            text,
+            reply_to_message_id=reply_to_message_id,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup
+        ) is not None
+
+    def send_message_returning_id(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: Optional[int] = None,
+        parse_mode: Optional[str] = None,
+        reply_markup: Optional[dict] = None
+    ) -> Optional[int]:
+        """Mengirim pesan Telegram dan mengembalikan message_id balasan agar dapat diupdate statusnya."""
+        res = self._send_message_raw(
+            chat_id,
+            text,
+            reply_to_message_id=reply_to_message_id,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup
+        )
+        if res and isinstance(res.get("result"), dict):
+            return res["result"].get("message_id")
+        return None
 
     def send_message_with_keyboard(
         self,
@@ -827,6 +864,57 @@ class TelegramClient:
                 logger.warning(f"editMessageText attempt {attempt} error: {e}")
                 time.sleep(0.8)
         return False
+
+    def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        reply_markup: Optional[dict] = None
+    ) -> bool:
+        """Memperbarui tombol inline (seperti status centang cetak) tanpa mengubah teks HTML asli."""
+        if not self.token or not chat_id or not message_id:
+            return False
+        endpoint = f"{self.api_url}/editMessageReplyMarkup"
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            resp = self.session.post(endpoint, json=payload, timeout=10)
+            data = resp.json()
+            if not data.get("ok"):
+                if "message is not modified" in str(data):
+                    return True
+                logger.debug(f"Telegram editMessageReplyMarkup info: {data}")
+                return False
+            return True
+        except Exception as e:
+            logger.debug(f"editMessageReplyMarkup error: {e}")
+            return False
+
+    def set_message_reaction(
+        self,
+        chat_id: int,
+        message_id: int,
+        emoji: Optional[str] = "👍"
+    ) -> bool:
+        """Memberi atau menghapus reaction emoji pada pesan asli resi di grup (best-effort)."""
+        if not self.token or not chat_id or not message_id:
+            return False
+        endpoint = f"{self.api_url}/setMessageReaction"
+        reaction_list = [{"type": "emoji", "emoji": emoji}] if emoji else []
+        payload = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction": reaction_list
+        }
+        try:
+            resp = self.session.post(endpoint, json=payload, timeout=8)
+            return bool(resp.json().get("ok"))
+        except Exception:
+            return False
 
     def send_document(
         self,
@@ -2850,24 +2938,30 @@ class GoogleSheetsManager:
         kurir: str,
         items_summary: str,
         jml_halaman: int = 1,
-        halaman_label: int = 1
+        halaman_label: int = 1,
+        queue_id: Optional[str] = None,
+        orig_msg_id: Optional[int] = None,
+        bot_msg_id: Optional[int] = None
     ) -> Optional[str]:
-        """Menyimpan metadata & Telegram file_id resi ke Tab Antrian_Cetak untuk fitur Gabung Resi 100x150mm."""
+        """Menyimpan metadata, Telegram file_id, & ID pesan resi ke Tab Antrian_Cetak."""
         if not file_id:
             return None
 
-        queue_id = "Q" + uuid.uuid4().hex[:7].upper()
+        queue_id = (queue_id or ("Q" + uuid.uuid4().hex[:7].upper())).strip().upper()
 
         def _add():
             try:
                 ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                if ws.col_count < 18:
+                    ws.add_cols(18 - ws.col_count)
             except gspread.exceptions.WorksheetNotFound:
-                ws = self.spreadsheet.add_worksheet(title=self.TAB_ANTRIAN_CETAK, rows=1000, cols=16)
+                ws = self.spreadsheet.add_worksheet(title=self.TAB_ANTRIAN_CETAK, rows=1000, cols=18)
                 self._worksheets[self.TAB_ANTRIAN_CETAK] = ws
                 ws.append_row([
                     "Queue_ID", "Timestamp", "Tanggal", "Chat_ID", "Pengirim",
                     "File_ID", "Mime_Type", "File_Name", "No_Resi", "Layanan",
-                    "Kurir", "Ringkasan_Barang", "Jml_Halaman", "Halaman_Label", "Status_Cetak"
+                    "Kurir", "Ringkasan_Barang", "Jml_Halaman", "Halaman_Label", "Status_Cetak",
+                    "Orig_Msg_ID", "Bot_Msg_ID", "Printed_By"
                 ])
 
             now_wita = datetime.now(timezone(timedelta(hours=8)))
@@ -2886,7 +2980,10 @@ class GoogleSheetsManager:
                 items_summary.strip(),
                 int(jml_halaman or 1),
                 int(halaman_label or 1),
-                "BELUM"
+                "BELUM",
+                str(orig_msg_id or ""),
+                str(bot_msg_id or ""),
+                ""
             ])
             return queue_id
 
@@ -2939,7 +3036,10 @@ class GoogleSheetsManager:
                     "items_summary": row[11].strip() if len(row) > 11 else "",
                     "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
                     "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
-                    "status_cetak": status_cetak
+                    "status_cetak": status_cetak,
+                    "orig_msg_id": int(row[15]) if len(row) > 15 and row[15].strip().isdigit() else None,
+                    "bot_msg_id": int(row[16]) if len(row) > 16 and row[16].strip().isdigit() else None,
+                    "printed_by": row[17].strip() if len(row) > 17 else ""
                 })
             return items
 
@@ -2976,32 +3076,50 @@ class GoogleSheetsManager:
                         "items_summary": row[11].strip() if len(row) > 11 else "",
                         "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
                         "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
-                        "status_cetak": (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM"
+                        "status_cetak": (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM",
+                        "orig_msg_id": int(row[15]) if len(row) > 15 and row[15].strip().isdigit() else None,
+                        "bot_msg_id": int(row[16]) if len(row) > 16 and row[16].strip().isdigit() else None,
+                        "printed_by": row[17].strip() if len(row) > 17 else ""
                     }
             return None
 
         return self._execute_with_retry(_get_one)
 
-    def mark_print_queue_printed(self, queue_ids: List[str]) -> int:
-        """Menandai daftar Queue_ID sebagai TERCETAK pada kolom Status_Cetak."""
+    def mark_print_queue_printed(
+        self,
+        queue_ids: List[str],
+        printed_by: str = "",
+        status: str = "TERCETAK"
+    ) -> int:
+        """Memperbarui Status_Cetak ('TERCETAK' atau 'BELUM') dan informasi pencetak di Antrian_Cetak."""
         targets = {q.strip().upper() for q in queue_ids if q and q.strip()}
         if not targets:
             return 0
 
+        status_val = "TERCETAK" if status.upper() == "TERCETAK" else "BELUM"
+        now_wita = datetime.now(timezone(timedelta(hours=8)))
+        short_actor = (printed_by or "Staf").strip().split()[0][:12]
+        printed_note = f"{short_actor} {now_wita.strftime('%H:%M')}" if status_val == "TERCETAK" else ""
+
         def _mark():
             try:
                 ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                if ws.col_count < 18:
+                    ws.add_cols(18 - ws.col_count)
                 records = ws.get_all_values()
             except gspread.exceptions.WorksheetNotFound:
                 return 0
 
             cells = []
+            matched_rows = 0
             for row_idx, row in enumerate(records[1:], start=2):
                 if row and row[0].strip().upper() in targets:
-                    cells.append(gspread.Cell(row=row_idx, col=15, value="TERCETAK"))
+                    matched_rows += 1
+                    cells.append(gspread.Cell(row=row_idx, col=15, value=status_val))
+                    cells.append(gspread.Cell(row=row_idx, col=18, value=printed_note))
             if cells:
                 ws.update_cells(cells)
-            return len(cells)
+            return matched_rows
 
         return self._execute_with_retry(_mark)
 
@@ -3303,6 +3421,7 @@ def get_print_queue_menu_markup(chat_type: str = "private") -> Tuple[str, dict]:
 
     total_all = len(all_items)
     total_unprinted = len(unprinted_items)
+    total_printed = max(0, total_all - total_unprinted)
     orig_pages_unprinted = sum(it.get("jml_halaman", 1) for it in unprinted_items)
 
     layanan_counts: Dict[str, int] = {}
@@ -3330,9 +3449,10 @@ def get_print_queue_menu_markup(chat_type: str = "private") -> Tuple[str, dict]:
         f"🖨️ <b>GABUNG &amp; CETAK RESI (STANDAR 100mm x 150mm)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"📅 <i>Tanggal: {tgl_str}</i>\n\n"
-        f"📥 <b>Resi Belum Dicetak:</b> <b>{total_unprinted} resi</b> "
+        f"⏳ <b>Belum Dicetak:</b> <b>{total_unprinted} resi</b> "
         f"<i>({orig_pages_unprinted} hal asli → {total_unprinted} hal ringkas)</i>\n"
-        f"📚 <b>Total Resi Masuk Hari Ini:</b> <b>{total_all} resi</b>\n"
+        f"✅ <b>Sudah Dicetak:</b> <b>{total_printed} resi</b>\n"
+        f"📚 <b>Total Masuk Hari Ini:</b> <b>{total_all} resi</b>\n"
         f"{svc_line}\n"
         f"💡 <b>Fitur Otomatis:</b>\n"
         f"• Ukuran persis <b>100mm x 150mm</b> (Printer Thermal)\n"
@@ -3633,6 +3753,67 @@ def get_opname_qty_markup(sku: str) -> Tuple[str, dict]:
     return text, {"inline_keyboard": buttons}
 
 
+def build_resi_action_markup(queue_id: str, is_printed: bool = False, printed_note: str = "") -> dict:
+    """Membuat inline keyboard di bawah resi dengan indikator status cetak (⏳ Belum / ✅ Sudah Dicetak)."""
+    if is_printed:
+        suffix = f" ({printed_note})" if printed_note else ""
+        status_btn_text = f"✅ SUDAH DICETAK{suffix}"
+    else:
+        status_btn_text = "⏳ Belum Dicetak • Tandai ✅"
+
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🖨️ Cetak 100x150mm (1 Hal)", "callback_data": f"cb_p150_{queue_id}"},
+                {"text": "📚 Gabung Resi Hari Ini", "callback_data": "btn_print_menu"}
+            ],
+            [
+                {"text": status_btn_text, "callback_data": f"cb_tgl_print_{queue_id}"}
+            ]
+        ]
+    }
+
+
+def sync_print_status_in_chats(entries: List[Dict[str, Any]], is_printed: bool = True, actor_name: str = ""):
+    """
+    Memperbarui tombol status cetak (⏳ / ✅) pada pesan bot di grup serta memberi/menghapus
+    reaction 👍 pada pesan PDF asli resi secara paralel (best-effort).
+    """
+    if not entries:
+        return
+
+    now_wita = datetime.now(timezone(timedelta(hours=8)))
+    short_actor = (actor_name or "Staf").strip().split()[0][:12]
+    printed_note = f"{short_actor} {now_wita.strftime('%H:%M')}" if is_printed else ""
+
+    def _sync_one(entry: Dict[str, Any]):
+        try:
+            c_id = int(entry.get("chat_id") or 0)
+        except (ValueError, TypeError):
+            c_id = 0
+        if not c_id:
+            return
+        qid = entry.get("queue_id", "")
+        b_msg_id = entry.get("bot_msg_id")
+        o_msg_id = entry.get("orig_msg_id")
+
+        if qid and b_msg_id:
+            telegram_client.edit_message_reply_markup(
+                c_id,
+                int(b_msg_id),
+                reply_markup=build_resi_action_markup(qid, is_printed=is_printed, printed_note=printed_note)
+            )
+        if o_msg_id:
+            telegram_client.set_message_reaction(
+                c_id,
+                int(o_msg_id),
+                emoji="👍" if is_printed else None
+            )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_sync_one, entries[:35]))
+
+
 def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     """Menangani aksi klik tombol dari inline keyboard (100% Native Telegram)."""
     cb_id = callback_query.get("id")
@@ -3646,7 +3827,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     user_name = (from_user.get("first_name", "") + " " + from_user.get("last_name", "")).strip() or "Admin"
 
     chat_type = chat.get("type", "")
-    is_print_cb = data.startswith(("btn_print_menu", "cb_p150_", "cb_merge_", "cb_print_"))
+    is_print_cb = data.startswith(("btn_print_menu", "cb_p150_", "cb_merge_", "cb_print_", "cb_tgl_print_"))
 
     # Verifikasi Otorisasi: Tombol admin hanya bisa diklik oleh user yang terotorisasi,
     # kecuali tombol cetak/gabung resi di grup operasional yang boleh diakses staf/seller.
@@ -3701,7 +3882,43 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             chat_id, pdf_bytes, out_name, caption=cap,
             reply_to_message_id=message_id, parse_mode="HTML", mime_type="application/pdf"
         )
+        sheets_manager.mark_print_queue_printed([queue_id], printed_by=user_name, status="TERCETAK")
+        entry["chat_id"] = str(chat_id)
+        entry["bot_msg_id"] = message_id
+        sync_print_status_in_chats([entry], is_printed=True, actor_name=user_name)
         return True, "cb_single_p150_sent"
+
+    elif data.startswith("cb_tgl_print_"):
+        queue_id = data.replace("cb_tgl_print_", "").strip()
+        entry = sheets_manager.get_print_queue_item_by_id(queue_id)
+        if not entry:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Data resi tersebut tidak ditemukan di antrian cetak.",
+                reply_to_message_id=message_id
+            )
+            return False, "toggle_print_not_found"
+
+        new_is_printed = entry.get("status_cetak") != "TERCETAK"
+        new_status = "TERCETAK" if new_is_printed else "BELUM"
+        sheets_manager.mark_print_queue_printed([queue_id], printed_by=user_name, status=new_status)
+
+        now_wita = datetime.now(timezone(timedelta(hours=8)))
+        short_actor = (user_name or "Staf").strip().split()[0][:12]
+        note = f"{short_actor} {now_wita.strftime('%H:%M')}" if new_is_printed else ""
+
+        telegram_client.edit_message_reply_markup(
+            chat_id,
+            message_id,
+            reply_markup=build_resi_action_markup(queue_id, is_printed=new_is_printed, printed_note=note)
+        )
+        if entry.get("orig_msg_id"):
+            telegram_client.set_message_reaction(
+                chat_id,
+                int(entry["orig_msg_id"]),
+                emoji="👍" if new_is_printed else None
+            )
+        return True, "cb_tgl_print_updated"
 
     elif data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full", "cb_merge_all_compact"]:
         only_unprinted = data in ["cb_merge_unprinted_compact", "cb_merge_unprinted_full"]
@@ -3717,7 +3934,7 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
 
         if only_unprinted:
             # Tandai lebih awal sebelum download paralel agar webhook retry tidak memproses antrian dua kali
-            sheets_manager.mark_print_queue_printed([e["queue_id"] for e in entries])
+            sheets_manager.mark_print_queue_printed([e["queue_id"] for e in entries], printed_by=user_name, status="TERCETAK")
 
         pdf_bytes, stats = merge_resis_to_single_pdf(entries, compact_one_page=compact_one_page)
         if not pdf_bytes:
@@ -3746,13 +3963,17 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             chat_id, pdf_bytes, out_name, caption=cap,
             parse_mode="HTML", mime_type="application/pdf"
         )
+        if only_unprinted:
+            sync_print_status_in_chats(entries, is_printed=True, actor_name=user_name)
         return True, "cb_merged_pdf_sent"
 
     elif data == "cb_print_mark_done":
         unprinted = sheets_manager.get_print_queue_items(only_unprinted=True)
-        cnt = sheets_manager.mark_print_queue_printed([e["queue_id"] for e in unprinted])
+        cnt = sheets_manager.mark_print_queue_printed([e["queue_id"] for e in unprinted], printed_by=user_name, status="TERCETAK")
+        if unprinted:
+            sync_print_status_in_chats(unprinted, is_printed=True, actor_name=user_name)
         p_text, p_markup = get_print_queue_menu_markup(chat_type=chat_type)
-        note = f"✅ <b>{cnt} resi</b> telah ditandai sudah dicetak.\n\n"
+        note = f"✅ <b>{cnt} resi</b> telah ditandai sudah dicetak (tombol &amp; tanda 👍 di grup diperbarui).\n\n"
         telegram_client.edit_message_text(chat_id, message_id, note + p_text, reply_markup=p_markup)
         return True, "cb_print_marked_done"
 
@@ -5032,8 +5253,12 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         telegram_client.send_message(chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML")
         return False, "sku_unknown", {"unknown": unknown_items}
 
-    # Simpan ke Antrian_Cetak apabila berupa file PDF/Gambar resi agar siap digabung 100x150mm
+    # Siapkan Queue_ID lebih awal jika berupa file PDF/Gambar resi agar balasan langsung menyertakan tombol status cetak
     queue_id: Optional[str] = None
+    has_printable_media = bool(media_meta.get("file_id") and processed_items)
+    if has_printable_media:
+        queue_id = "Q" + uuid.uuid4().hex[:7].upper()
+
     try:
         ai_label_page = int(ai_result.get("halaman_label") or 1)
     except (ValueError, TypeError):
@@ -5042,22 +5267,6 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         ai_product_page = int(ai_result.get("halaman_produk") or 1)
     except (ValueError, TypeError):
         ai_product_page = 1
-
-    if media_meta.get("file_id") and processed_items:
-        items_summary_str = ", ".join(f"{p['qty']}x {p['nama']}" for p in processed_items)
-        queue_id = sheets_manager.add_print_queue_item(
-            chat_id=chat_id,
-            pengirim=user_name,
-            file_id=media_meta["file_id"],
-            mime_type=media_meta.get("mime_type", "application/pdf"),
-            file_name=media_meta.get("file_name", ""),
-            no_resi=final_no_resi,
-            layanan=final_layanan,
-            kurir=final_kurir,
-            items_summary=items_summary_str,
-            jml_halaman=media_meta.get("page_count", 1),
-            halaman_label=ai_label_page
-        )
 
     is_resi = bool(final_no_resi or media_bytes or media_meta.get("file_id"))
     header_title = "📄 <b>BARANG KELUAR (RESI TERVERIFIKASI):</b>" if is_resi else "🤖 <b>BARANG KELUAR (GEMINI AI):</b>"
@@ -5113,19 +5322,32 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     if now_wita.hour >= 18 or now_wita.hour < 8:
         lines.append("🌙 <i>Catatan: Resi diterima di luar jam operasional (tutup 18:00 WITA). Paket dijadwalkan dipacking pada kloter pagi besok (mulai 08:00 WITA / 07:00 WIB).</i>")
 
-    resi_markup = None
-    if queue_id:
-        resi_markup = {
-            "inline_keyboard": [[
-                {"text": "🖨️ Cetak 100x150mm (1 Hal)", "callback_data": f"cb_p150_{queue_id}"},
-                {"text": "📚 Gabung Resi Hari Ini", "callback_data": "btn_print_menu"}
-            ]]
-        }
+    resi_markup = build_resi_action_markup(queue_id, is_printed=False) if queue_id else None
 
     telegram_msg = "\n".join(lines)
-    telegram_client.send_message(
+    bot_msg_id = telegram_client.send_message_returning_id(
         chat_id, telegram_msg, reply_to_message_id=message_id, parse_mode="HTML", reply_markup=resi_markup
     )
+
+    if has_printable_media and queue_id:
+        items_summary_str = ", ".join(f"{p['qty']}x {p['nama']}" for p in processed_items)
+        sheets_manager.add_print_queue_item(
+            chat_id=chat_id,
+            pengirim=user_name,
+            file_id=media_meta["file_id"],
+            mime_type=media_meta.get("mime_type", "application/pdf"),
+            file_name=media_meta.get("file_name", ""),
+            no_resi=final_no_resi,
+            layanan=final_layanan,
+            kurir=final_kurir,
+            items_summary=items_summary_str,
+            jml_halaman=media_meta.get("page_count", 1),
+            halaman_label=ai_label_page,
+            queue_id=queue_id,
+            orig_msg_id=message_id,
+            bot_msg_id=bot_msg_id
+        )
+
     return True, "multi_item_outflow", {"items": processed_items, "no_resi": final_no_resi, "queue_id": queue_id}
 
 
