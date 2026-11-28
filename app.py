@@ -522,26 +522,32 @@ def extract_qty_from_text(text: str, kode_sku: str = "") -> int:
     if match_unit_orig:
         return max(1, int(match_unit_orig.group(1)))
 
-    # 6. Angka setelah keyword jumlah / perkalian
+    # 6. Angka setelah keyword jumlah / perkalian (batasi < 500 agar harga/resi tidak terbaca sebagai qty)
     keyword_pattern = r'(?:qty|jumlah|total|ambil|x|\*)\s*[:=]?\s*(\d+)\b'
     match_keyword = re.search(keyword_pattern, clean_text, re.IGNORECASE)
     if match_keyword:
-        return max(1, int(match_keyword.group(1)))
+        val = int(match_keyword.group(1))
+        if 1 <= val < 500:
+            return val
 
-    # 7. Angka murni di akhir kalimat
+    # 7. Angka murni di akhir kalimat (abaikan nominal harga/kode >= 500 seperti 112000)
     end_pattern = r'\b(\d+)\s*$'
     match_end = re.search(end_pattern, clean_text)
     if match_end:
-        return max(1, int(match_end.group(1)))
+        val = int(match_end.group(1))
+        if 1 <= val < 500:
+            return val
 
-    # 8. Angka yang TIDAK diikuti satuan ukuran fisik (ml, l, g, gr, kg, oz, cm, m)
+    # 8. Angka yang TIDAK diikuti satuan ukuran fisik (ml, l, g, gr, kg, oz, cm, m) dan < 500
     candidates = re.findall(
         r'\b(\d+)\b(?!\s*(?:ml|l|liter|g|gr|gram|kg|oz|mm|cm|m)\b)',
         clean_text,
         re.IGNORECASE
     )
-    if candidates:
-        return max(1, int(candidates[-1]))
+    for c_str in reversed(candidates):
+        val = int(c_str)
+        if 1 <= val < 500:
+            return val
 
     return 1
 
@@ -955,6 +961,55 @@ def normalize_filename_for_parsing(file_name: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def is_non_product_dummy_text(text: str) -> bool:
+    """Mendeteksi apakah baris/item merupakan pelengkap non-stok seperti [NOT FOR SALE] atau packing bubblewrap/kardus."""
+    if not text:
+        return False
+    low = text.lower()
+    if re.search(r'not\s*for\s*sale|tidak\s*untuk\s*dijual', low):
+        return True
+    if re.search(r'(?:packing\s+(?:aman|nyaman|extra|tambahan)|bubble\s*wrap|extra\s*bubble|dan\s*kardus)', low):
+        return True
+    return False
+
+
+def strip_non_product_dummy_lines(text: str) -> Tuple[str, int]:
+    """
+    Menyaring baris '[ NOT FOR SALE ] = packing aman nyaman bubblewrap dan kardus'
+    dari hasil ekstraksi teks PDF agar tidak memicu anomali penjumlahan qty.
+    """
+    if not text:
+        return "", 0
+
+    raw_lines = text.splitlines()
+    kept_lines: List[str] = []
+    removed_count = 0
+    prev_was_dummy = False
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            prev_was_dummy = False
+            continue
+
+        if is_non_product_dummy_text(stripped):
+            # Abaikan baris continuation pendek seperti "dan kardus" tepat setelah dummy line
+            if prev_was_dummy and re.fullmatch(r'(?:dan|&)?\s*kardus\s*', stripped, flags=re.IGNORECASE):
+                continue
+            removed_count += 1
+            prev_was_dummy = True
+            continue
+
+        if prev_was_dummy and re.fullmatch(r'(?:dan|&)?\s*kardus\s*(?:\d+\s*){0,2}', stripped, flags=re.IGNORECASE):
+            prev_was_dummy = False
+            continue
+
+        prev_was_dummy = False
+        kept_lines.append(line)
+
+    return "\n".join(kept_lines).strip(), removed_count
+
+
 def extract_pdf_pages_info(pdf_bytes: bytes) -> Tuple[str, int, List[str]]:
     """Mengekstrak teks per halaman dari file PDF resi beserta jumlah halamannya."""
     try:
@@ -978,10 +1033,28 @@ def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
     return text
 
 
-def is_pdf_page_meaningful(page: Any) -> bool:
-    """Memeriksa apakah halaman PDF berisi konten nyata (teks, gambar, atau objek) agar halaman kosong dapat dibuang."""
+def is_pdf_page_meaningful(page: Any, page_idx: int = 0) -> bool:
+    """
+    Memeriksa apakah halaman PDF berisi konten nyata (bukan halaman kosong dan bukan halaman
+    luapan '[NOT FOR SALE] / bubblewrap' saja pada halaman lanjutan).
+    """
     try:
         txt = (page.extract_text() or "").strip()
+        if page_idx > 0 and txt:
+            cleaned, dummy_cnt = strip_non_product_dummy_lines(txt)
+            # Jika halaman 2+ hanya berisi luapan baris NOT FOR SALE & tidak ada alamat/label utama
+            if dummy_cnt >= 2:
+                has_label_markers = any(k in cleaned.lower() for k in ["penerima", "pengirim", "alamat"])
+                # Buang baris footer pendek seperti "# Nama Produk SKU Variasi Qty" / "Pesan:" / no resi berulang
+                non_header = [
+                    ln for ln in cleaned.splitlines()
+                    if ln.strip()
+                    and not re.match(r'^#\s*nama\s*produk', ln.strip(), re.IGNORECASE)
+                    and not re.match(r'^pesan\s*:', ln.strip(), re.IGNORECASE)
+                ]
+                if not has_label_markers and len(" ".join(non_header)) < 60:
+                    return False
+
         if len(txt) >= 5:
             return True
         if getattr(page, "images", None) and len(page.images) > 0:
@@ -1164,7 +1237,7 @@ def build_100x150_pages_from_pdf(
     if compact_one_page:
         selected_indices = [detect_best_label_page_index(reader, ai_label_page=ai_label_page)]
     else:
-        selected_indices = [i for i, p in enumerate(reader.pages) if is_pdf_page_meaningful(p)]
+        selected_indices = [i for i, p in enumerate(reader.pages) if is_pdf_page_meaningful(p, page_idx=i)]
         if not selected_indices:
             selected_indices = [0]
 
@@ -1368,7 +1441,9 @@ def extract_message_media_details(message: dict) -> Tuple[str, Optional[bytes], 
         "mime_type": "",
         "is_pdf": False,
         "is_image": False,
-        "page_count": 0
+        "page_count": 0,
+        "dummy_count": 0,
+        "cleaned_pdf_text": ""
     }
 
     document = message.get("document")
@@ -1382,27 +1457,40 @@ def extract_message_media_details(message: dict) -> Tuple[str, Optional[bytes], 
         file_bytes = telegram_client.get_file_bytes(file_id)
         if file_bytes:
             if file_name.lower().endswith(".pdf") or "pdf" in mime_type.lower():
-                extracted_pdf_text, page_count, _ = extract_pdf_pages_info(file_bytes)
+                extracted_pdf_text, page_count, page_texts = extract_pdf_pages_info(file_bytes)
+                cleaned_pdf_text, dummy_count = strip_non_product_dummy_lines(extracted_pdf_text)
                 meta.update({
                     "file_id": file_id,
                     "file_name": file_name,
                     "file_name_clean": file_name_clean,
                     "mime_type": "application/pdf",
                     "is_pdf": True,
-                    "page_count": page_count
+                    "page_count": page_count,
+                    "dummy_count": dummy_count,
+                    "cleaned_pdf_text": cleaned_pdf_text
                 })
                 parts = [f"Nama File: {file_name} ({file_name_clean})"]
                 if page_count > 1:
                     parts.append(f"Total Halaman PDF: {page_count} halaman")
-                if extracted_pdf_text:
+                if dummy_count > 0:
+                    parts.append(f"Info Filter: {dummy_count} baris [NOT FOR SALE]/packing bubblewrap telah disaring (BUKAN barang stok).")
+                if cleaned_pdf_text:
+                    parts.append(f"Isi Teks Resi:\n{cleaned_pdf_text}")
+                elif extracted_pdf_text:
                     parts.append(f"Isi Teks Resi:\n{extracted_pdf_text}")
                 if caption_or_text:
                     parts.append(f"Catatan Caption: {caption_or_text}")
                 combined_text = "\n".join(parts).strip()
-                logger.info(f"Hasil ekstraksi teks dari PDF ({len(extracted_pdf_text)} karakter, {page_count} halaman).")
-                # Tetap kirim PDF ke Gemini bila <= 4.5MB agar halaman gambar/tabel terbaca penuh
-                media_payload = file_bytes if len(file_bytes) <= 4_500_000 else None
-                media_mime = "application/pdf" if media_payload else None
+                logger.info(f"Hasil ekstraksi teks dari PDF ({len(cleaned_pdf_text)} karakter bersih, {page_count} halaman, {dummy_count} baris NOT FOR SALE disaring).")
+                # Jika PDF teksnya bersih & mengandung baris NOT FOR SALE spam, cukup kirim teks bersih ke Gemini
+                # agar AI tidak tertipu oleh 30 baris dummy visual. Jika teks minim/PDF gambar, tetap kirim file PDF.
+                has_unreadable_page = any(len((pt or "").strip()) < 25 for pt in page_texts[:2])
+                if dummy_count >= 3 and len(cleaned_pdf_text) >= 60 and not has_unreadable_page:
+                    media_payload = None
+                    media_mime = None
+                else:
+                    media_payload = file_bytes if len(file_bytes) <= 4_500_000 else None
+                    media_mime = "application/pdf" if media_payload else None
                 return combined_text, media_payload, media_mime, meta
 
             elif any(mime_type.lower().startswith(p) for p in ["image/", "photo/"]):
@@ -2973,6 +3061,10 @@ class GeminiNormalizer:
             "PENTING: Bedakan teks deskripsi judul produk (misal 'isi 5 sachet' atau '10 sachet') dengan jumlah beli/varian yang dipesan! "
             "Jika order berupa box (misal '1 box Garaga' / '1 box Arjuna'), konversi mengikuti isi box (Garaga/Arjuna = 5 pcs/box; G-MAX/V-MAX = 10 pcs/box). "
             "Jika order berupa eceran (misal '3 pcs' atau '3 sachet'), gunakan jumlah eceran tersebut.\n\n"
+            "ATURAN PENTING PENGECUALIAN BARANG NON-STOK / DUMMY (WAJIB DIPATUHI):\n"
+            "- ABAIKAN dan JANGAN PERNAH menghitung atau memasukkan baris item bertuliskan: '[ NOT FOR SALE ]', 'NOT FOR SALE', 'TIDAK UNTUK DIJUAL', 'packing aman', 'bubblewrap', 'bubble wrap', 'kardus', 'extra packing', 'free gift', 'bonus'.\n"
+            "- Seringkali 1 resi marketplace berisi 10-35 baris dummy '[ NOT FOR SALE ] = packing aman nyaman bubblewrap dan kardus' dengan Qty masing-masing 1. JANGAN menjumlahkan baris dummy tersebut ke dalam qty produk utama, dan JANGAN pernah mengambil nomor urut tabel (#1..#31) atau kolom Variasi (28, 20, 24, dll) atau harga (misal 112000) sebagai qty!\n"
+            "- Contoh: Jika baris #1 adalah 'Intimate Blue Gel ... | Qty: 1', lalu baris #2 s.d #31 adalah '[ NOT FOR SALE ] = packing aman ... | Qty: 1', maka produk keluar HANYA 'VERBAGEL BLUE' dengan qty = 1 (BUKAN 31!).\n\n"
             "ATURAN EKSTRAKSI RESI, NAMA FILE, MULTI-HALAMAN & MULTI-ITEM:\n"
             "1. Ekstrak 'no_resi' dari teks/dokumen/nama file resi jika ada (misal nomor resi Anteraja, SPX, J&T, SiCepat, JNE, dsb). Jika tidak ada resi, isi string kosong \"\".\n"
             "2. Ekstrak 'kurir' (nama ekspedisi/kurir, contoh: 'SPX', 'J&T', 'SiCepat', 'JNE', 'GoSend', 'GrabExpress', 'Anteraja', 'Paxel', 'Lion Parcel', dsb). Jika tidak terdeteksi, isi \"\".\n"
@@ -3089,6 +3181,9 @@ class GeminiNormalizer:
             valid_items = []
             for it in result.get("items", []):
                 if not isinstance(it, dict):
+                    continue
+                raw_label = f"{it.get('nama_asli_seller', '')} {it.get('nama_standar', '')}"
+                if is_non_product_dummy_text(raw_label) and (it.get("kode_sku", "").strip().upper() in ("", "UNKNOWN")):
                     continue
                 try:
                     it["qty"] = max(1, int(it.get("qty", 1)))
@@ -4821,6 +4916,8 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
 
     processed_items = []
     unknown_items = []
+    dummy_count = media_meta.get("dummy_count", 0)
+    cleaned_pdf_text = media_meta.get("cleaned_pdf_text", "")
 
     for item in items_to_process:
         kode_sku = item.get("kode_sku", "").strip().upper()
@@ -4829,9 +4926,25 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         satuan_asli = item.get("satuan_asli", "pcs")
         nama_asli_seller = item.get("nama_asli_seller", "").strip() or fname_clean or pesan_seller
 
+        if is_non_product_dummy_text(f"{nama_asli_seller} {nama_standar}"):
+            logger.info(f"Item dummy non-stok diabaikan: {nama_asli_seller}")
+            continue
+
         if kode_sku == "UNKNOWN" or not kode_sku:
             unknown_items.append(nama_asli_seller or "Produk Tidak Dikenal")
             continue
+
+        # Anomaly Guard: Cegah penjumlahan baris [NOT FOR SALE] ke dalam qty produk utama
+        if dummy_count >= 3 and qty_pcs >= dummy_count:
+            if qty_pcs == dummy_count + 1:
+                corrected_qty = 1
+            else:
+                corrected_qty = max(1, qty_pcs - dummy_count)
+            logger.warning(
+                f"Anomaly Guard aktif untuk {kode_sku}: qty AI={qty_pcs} terindikasi tercampur "
+                f"{dummy_count} baris NOT FOR SALE -> dikoreksi menjadi {corrected_qty} pcs."
+            )
+            qty_pcs = corrected_qty
 
         nama_resmi = sheets_manager.get_nama_standar_by_sku(kode_sku) or nama_standar
         current_qty, new_qty, is_stok_kurang, _ = sheets_manager.update_or_create_stok(
