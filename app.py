@@ -1112,6 +1112,68 @@ def normalize_filename_for_parsing(file_name: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def find_master_skus_in_text(text: str, master_map: Dict[str, str]) -> List[str]:
+    """Menemukan daftar SKU unik yang nama resminya muncul utuh (word-boundary) di dalam teks."""
+    if not text or not master_map:
+        return []
+    low = re.sub(r"\s+", " ", text.lower()).strip()
+    candidates = sorted(
+        ((sku.strip().upper(), nama.strip().lower()) for sku, nama in master_map.items() if sku and nama and len(nama.strip()) >= 3),
+        key=lambda item: len(item[1]),
+        reverse=True
+    )
+    occupied_spans: List[Tuple[int, int]] = []
+    matched_skus: List[str] = []
+    for sku, nama_low in candidates:
+        pattern = r"(?<![a-z0-9])" + re.escape(nama_low).replace(r"\ ", r"[\s\-]+") + r"(?![a-z0-9])"
+        for m in re.finditer(pattern, low):
+            span = m.span()
+            if any(not (span[1] <= s0 or span[0] >= s1) for s0, s1 in occupied_spans):
+                continue
+            occupied_spans.append(span)
+            if sku not in matched_skus:
+                matched_skus.append(sku)
+            break
+    return matched_skus
+
+
+def resolve_combo_sku_from_context(
+    kode_sku: str,
+    nama_asli_seller: str,
+    fname_clean: str,
+    pdf_text: str,
+    master_map: Dict[str, str],
+    kamus_lookup_fn: Any = None
+) -> str:
+    """
+    Menyelesaikan disambiguasi judul listing marketplace yang menyebut lebih dari 1 produk
+    (misal judul Paket Combo 'Extrass & Breast G') dengan memprioritaskan Nama File resi
+    dan konfirmasi teks resi ketika hanya satu SKU teridentifikasi jelas pada nama file.
+    """
+    if not fname_clean or not master_map:
+        return kode_sku
+
+    fname_skus = find_master_skus_in_text(fname_clean, master_map)
+    if len(fname_skus) != 1 and kamus_lookup_fn:
+        k_sku = kamus_lookup_fn(fname_clean)
+        if k_sku and not fname_skus:
+            fname_skus = [k_sku.strip().upper()]
+
+    if len(fname_skus) != 1:
+        return kode_sku
+
+    target_sku = fname_skus[0]
+    if target_sku == kode_sku:
+        return kode_sku
+
+    # Hanya override bila konteks judul/resi juga memang menyebut produk pada nama file (listing combo/salah pilih AI)
+    title_skus = find_master_skus_in_text(nama_asli_seller, master_map)
+    pdf_skus = find_master_skus_in_text(pdf_text, master_map)
+    if target_sku in title_skus or target_sku in pdf_skus:
+        return target_sku
+    return kode_sku
+
+
 def is_non_product_dummy_text(text: str) -> bool:
     """Mendeteksi apakah baris/item merupakan pelengkap non-stok seperti [NOT FOR SALE] atau packing/peking bubblewrap/kardus."""
     if not text:
@@ -3266,9 +3328,27 @@ class GoogleSheetsManager:
 
     def append_kamus_alias(self, nama_asli_seller: str, kode_sku: str) -> bool:
         def _append():
-            ws = self.get_worksheet(self.TAB_KAMUS)
             clean_nama = nama_asli_seller.strip()
             clean_sku = kode_sku.strip().upper()
+            if not clean_nama or not clean_sku:
+                return False
+
+            # Cegah menyimpan judul listing combo/ambigu (yang menyebut >= 2 produk Master berbeda) ke Kamus_Alias
+            master_map = self._get_master_map()
+            matched_master_skus = find_master_skus_in_text(clean_nama, master_map)
+            if len(matched_master_skus) >= 2:
+                logger.info(
+                    f"Alias combo/ambigu ({matched_master_skus}) tidak disimpan otomatis ke Kamus_Alias: '{clean_nama[:80]}'"
+                )
+                return False
+
+            # Cegah duplikasi baris yang sudah tersimpan di Kamus_Alias
+            clean_low = clean_nama.lower()
+            for existing_alias, _existing_sku in self._get_kamus_aliases():
+                if existing_alias == clean_low:
+                    return False
+
+            ws = self.get_worksheet(self.TAB_KAMUS)
             ws.append_row([clean_nama, clean_sku])
             self._kamus_cache = None
             logger.info(f"Data baru diappend ke Kamus_Alias: ['{clean_nama}', '{clean_sku}']")
@@ -3547,6 +3627,10 @@ class GeminiNormalizer:
             "2. Ekstrak 'kurir' (nama ekspedisi/kurir, contoh: 'SPX', 'J&T', 'SiCepat', 'JNE', 'GoSend', 'GrabExpress', 'Anteraja', 'Paxel', 'Lion Parcel', dsb). Jika tidak terdeteksi, isi \"\".\n"
             "3. Ekstrak 'layanan_pengiriman': klasifikasikan jenis layanan pengiriman ke salah satu nilai persis ini: 'INSTANT', 'SAMEDAY', 'NEXT DAY', 'KARGO', 'HEMAT', 'REGULER'. Jika tidak tertera atau standar, isi 'REGULER'.\n"
             "4. PENTING - BACA NAMA FILE & SELURUH HALAMAN PDF: Resi PDF sering memiliki 1-3 halaman di mana barcode di halaman 1 dan nama barang baru muncul di halaman 2 atau 3, ATAU nama barang tidak tercetak di dalam label namun tertulis pada 'Nama File'. WAJIB periksa seluruh halaman PDF maupun 'Nama File' untuk mengekstrak nama barang, kuantitas (qty), dan layanan pengiriman!\n"
+            "4b. PENTING - PRIORITAS KOLOM SKU, VARIASI & NAMA FILE PADA LISTING COMBO: Jika judul 'Nama Produk' marketplace berupa paket/combo yang menyebut beberapa produk sekaligus (contoh: 'Paket Breast & Body Perfect Combo - Extrass Pembesar Bokong & Breast G Serum...'), JANGAN langsung mengambil nama produk pertama atau lain dari judul iklan tersebut sebelum mengecek kolom 'SKU', kolom 'Variasi', dan 'Nama File'!\n"
+            "    - Jika kolom SKU='EXTRASS' atau Variasi='Pembesar Bokong' atau Nama File menyebut 'Extrass' -> item yang keluar HANYA SKU EXTRASS!\n"
+            "    - Jika kolom Variasi='Breast G' atau Nama File menyebut 'Breast G' -> item yang keluar HANYA SKU BREAST G!\n"
+            "    - Hanya keluarkan 2 item jika kolom Variasi/Qty memang menunjukkan beli paket combo isi keduanya sekaligus.\n"
             "5. Tentukan juga 'halaman_label' (nomor halaman 1-based tempat barcode/resi utama berada, default 1) dan 'halaman_produk' (nomor halaman 1-based tempat nama barang ditemukan, atau 0 jika hanya dari Nama File, default 1).\n"
             "6. Ekstrak SEMUA barang dalam pesanan ke dalam list 'items'. Jika pesanan berisi lebih dari 1 macam barang (orderan campuran/bundle), masukkan seluruh barang ke dalam array 'items'.\n"
             "7. Cocokkan setiap barang ke SKU terdekat di Master SKU. Jika barang tidak ada di Master SKU, set 'kode_sku': 'UNKNOWN' dan 'nama_standar': 'UNKNOWN'.\n"
@@ -5641,6 +5725,21 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         if kode_sku == "UNKNOWN" or not kode_sku:
             unknown_items.append(nama_asli_seller or "Produk Tidak Dikenal")
             continue
+
+        if len(items_to_process) == 1:
+            resolved_sku = resolve_combo_sku_from_context(
+                kode_sku=kode_sku,
+                nama_asli_seller=nama_asli_seller,
+                fname_clean=fname_clean,
+                pdf_text=cleaned_pdf_text or pesan_seller,
+                master_map=sheets_manager._get_master_map(),
+                kamus_lookup_fn=sheets_manager.search_kamus_alias
+            )
+            if resolved_sku != kode_sku:
+                logger.info(
+                    f"Disambiguasi combo: AI memilih '{kode_sku}' tetapi Nama File/Konteks ('{fname_clean}') menunjuk ke '{resolved_sku}'."
+                )
+                kode_sku = resolved_sku
 
         # Anomaly Guard: Cegah penjumlahan baris [NOT FOR SALE] ke dalam qty produk utama
         if dummy_count >= 3 and qty_pcs >= dummy_count:
