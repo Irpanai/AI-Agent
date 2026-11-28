@@ -36,7 +36,7 @@ from flask import Flask, request, jsonify, render_template
 from dotenv import load_dotenv
 import requests
 import pypdf
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageChops
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
@@ -1055,13 +1055,17 @@ def normalize_filename_for_parsing(file_name: str) -> str:
 
 
 def is_non_product_dummy_text(text: str) -> bool:
-    """Mendeteksi apakah baris/item merupakan pelengkap non-stok seperti [NOT FOR SALE] atau packing bubblewrap/kardus."""
+    """Mendeteksi apakah baris/item merupakan pelengkap non-stok seperti [NOT FOR SALE] atau packing/peking bubblewrap/kardus."""
     if not text:
         return False
     low = text.lower()
     if re.search(r'not\s*for\s*sale|tidak\s*untuk\s*dijual', low):
         return True
-    if re.search(r'(?:packing\s+(?:aman|nyaman|extra|tambahan)|bubble\s*wrap|extra\s*bubble|dan\s*kardus)', low):
+    if re.search(
+        r'(?:p[ae]cking\s+(?:aman|nyaman|extra|tambahan)|p[ae]king\s+(?:aman|nyaman|extra|tambahan)|'
+        r'hadiah\s+(?:p[ae]cking|p[ae]king|tambahan)|bubble\s*wrap|extra\s*bubble|dan\s*kardus)',
+        low
+    ):
         return True
     return False
 
@@ -1440,6 +1444,93 @@ def create_stamp_overlay_pdf(
     return buf.getvalue()
 
 
+def detect_tight_content_bbox(page: Any) -> Tuple[float, float, float, float]:
+    """
+    Mendeteksi batas konten aktual (teks, barcode, QR, garis tabel) pada halaman PDF
+    agar area putih kosong pada PDF A4 setengah halaman atau landscape dapat dipotong otomatis
+    sehingga label tercetak besar & penuh di ukuran 100mm x 150mm.
+    """
+    mbox = page.cropbox if page.cropbox is not None else page.mediabox
+    mx0 = float(mbox.left)
+    my0 = float(mbox.bottom)
+    mx1 = float(mbox.right)
+    my1 = float(mbox.top)
+    mw = max(1.0, mx1 - mx0)
+    mh = max(1.0, my1 - my0)
+
+    xs: List[float] = []
+    ys: List[float] = []
+
+    def _add_pt(px: float, py: float):
+        if (mx0 - 5.0) <= px <= (mx1 + 5.0) and (my0 - 5.0) <= py <= (my1 + 5.0):
+            xs.append(max(mx0, min(mx1, px)))
+            ys.append(max(my0, min(my1, py)))
+
+    def _v_text(text, cm, tm, font_dict, font_size):
+        if not text or not text.strip():
+            return
+        try:
+            fs = float(font_size or 10.0)
+            M = _mult_pdf_matrix(list(tm), list(cm))
+            char_len = max(1, len(text.rstrip()))
+            for lx, ly in [(0.0, -0.3 * fs), (char_len * 0.6 * fs, 1.0 * fs)]:
+                px, py = _apply_pdf_matrix(lx, ly, M)
+                _add_pt(px, py)
+        except Exception:
+            pass
+
+    def _v_op(op, args, cm, tm):
+        try:
+            ca, cb, cc, cd, ce, cf = [float(v) for v in cm]
+            if op == b"re" and len(args) == 4:
+                rx, ry, rw, rh = [float(a) for a in args]
+                # Abaikan persegi latar belakang satu halaman penuh
+                p1x, p1y = ca * rx + cc * ry + ce, cb * rx + cd * ry + cf
+                p2x, p2y = ca * (rx + rw) + cc * (ry + rh) + ce, cb * (rx + rw) + cd * (ry + rh) + cf
+                box_w = abs(p2x - p1x)
+                box_h = abs(p2y - p1y)
+                if box_w >= 0.90 * mw and box_h >= 0.90 * mh:
+                    return
+                if box_w < 1.0 and box_h < 1.0:
+                    return
+                _add_pt(p1x, p1y)
+                _add_pt(p2x, p2y)
+            elif op in (b"m", b"l") and len(args) == 2:
+                lx, ly = float(args[0]), float(args[1])
+                _add_pt(ca * lx + cc * ly + ce, cb * lx + cd * ly + cf)
+            elif op == b"Do":
+                # Unit square [0,1]x[0,1] untuk gambar barcode / QR code
+                p1x, p1y = ce, cf
+                p2x, p2y = ca + cc + ce, cb + cd + cf
+                box_w = abs(p2x - p1x)
+                box_h = abs(p2y - p1y)
+                if 5.0 <= box_w < 0.92 * mw and 5.0 <= box_h < 0.92 * mh:
+                    _add_pt(p1x, p1y)
+                    _add_pt(p2x, p2y)
+        except Exception:
+            pass
+
+    try:
+        page.extract_text(visitor_text=_v_text, visitor_operand_before=_v_op)
+    except Exception:
+        return mx0, my0, mx1, my1
+
+    if not xs or not ys:
+        return mx0, my0, mx1, my1
+
+    pad = 6.0  # ~2.1mm ruang batas tepi frame resi
+    bx0 = max(mx0, min(xs) - pad)
+    by0 = max(my0, min(ys) - pad)
+    bx1 = min(mx1, max(xs) + pad)
+    by1 = min(my1, max(ys) + pad)
+
+    cw = bx1 - bx0
+    ch = by1 - by0
+    if cw < 50.0 or ch < 50.0:
+        return mx0, my0, mx1, my1
+    return bx0, by0, bx1, by1
+
+
 def build_100x150_pages_from_pdf(
     pdf_bytes: bytes,
     items_summary: str = "",
@@ -1452,7 +1543,8 @@ def build_100x150_pages_from_pdf(
 ) -> Tuple[List[Any], int, int]:
     """
     Mengonversi file PDF resi (1-3+ halaman) menjadi daftar halaman ukuran standar
-    100mm x 150mm, menutup nomor HP bila ada, dan memberi stempel info produk di bagian bawah.
+    100mm x 150mm, memangkas ruang putih kosong A4, memutar otomatis resi landscape
+    jika diperlukan agar terbaca penuh, menutup nomor HP, dan memberi stempel info produk.
     """
     reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
     orig_count = len(reader.pages)
@@ -1472,34 +1564,54 @@ def build_100x150_pages_from_pdf(
     avail_w = LABEL_WIDTH_PT - (2.0 * margin_x)
     avail_h = LABEL_HEIGHT_PT - top_margin - bottom_reserved
 
+    work_writer = pypdf.PdfWriter(clone_from=reader)
     out_pages: List[Any] = []
     for pos, idx in enumerate(selected_indices, start=1):
-        src_page = reader.pages[idx]
+        src_page = work_writer.pages[idx]
         try:
             if getattr(src_page, "rotation", 0):
                 src_page.transfer_rotation_to_content()
         except Exception:
             pass
 
-        mbox = src_page.mediabox
-        src_w = max(1.0, float(mbox.width))
-        src_h = max(1.0, float(mbox.height))
-        src_left = float(mbox.left)
-        src_bottom = float(mbox.bottom)
+        # 1. Pangkas ruang putih kosong (misal label Shopee hanya di sisi kiri kertas A4)
+        bx0, by0, bx1, by1 = detect_tight_content_bbox(src_page)
+        cw = max(1.0, bx1 - bx0)
+        ch = max(1.0, by1 - by0)
 
-        scale = min(avail_w / src_w, avail_h / src_h)
-        tx = (LABEL_WIDTH_PT - src_w * scale) / 2.0 - src_left * scale
-        ty = bottom_reserved + (avail_h - src_h * scale) / 2.0 - src_bottom * scale
+        # 2. Auto-rotasi 90 derajat bila konten aktual benar-benar berbentuk landscape lebar
+        # agar memenuhi stiker vertikal 100mm x 150mm secara maksimal
+        if cw > ch * 1.25:
+            portrait_scale = min(avail_w / cw, avail_h / ch)
+            rotated_scale = min(avail_w / ch, avail_h / cw)
+            if rotated_scale > portrait_scale * 1.15:
+                try:
+                    src_page.rotate(90)
+                    src_page.transfer_rotation_to_content()
+                    bx0, by0, bx1, by1 = detect_tight_content_bbox(src_page)
+                    cw = max(1.0, bx1 - bx0)
+                    ch = max(1.0, by1 - by0)
+                except Exception:
+                    pass
+
+        try:
+            src_page.cropbox = pypdf.generic.RectangleObject((bx0, by0, bx1, by1))
+        except Exception:
+            pass
+
+        scale = min(avail_w / cw, avail_h / ch)
+        tx = (LABEL_WIDTH_PT - cw * scale) / 2.0 - bx0 * scale
+        ty = bottom_reserved + (avail_h - ch * scale) / 2.0 - by0 * scale
 
         dest_redaction_boxes: List[Tuple[float, float, float, float]] = []
         if mask_phone_numbers:
             src_boxes = find_phone_redaction_boxes(src_page)
-            for bx, by, bw, bh in src_boxes:
+            for rbx, rby, rbw, rbh in src_boxes:
                 dest_redaction_boxes.append((
-                    bx * scale + tx,
-                    by * scale + ty,
-                    bw * scale,
-                    bh * scale
+                    rbx * scale + tx,
+                    rby * scale + ty,
+                    rbw * scale,
+                    rbh * scale
                 ))
 
         tmp_writer = pypdf.PdfWriter()
@@ -1535,6 +1647,31 @@ def build_100x150_page_from_image(
     img = ImageOps.exif_transpose(img)
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
+
+    # Pangkas margin putih polos di tepi screenshot bila ada
+    try:
+        rgb_img = img.convert("RGB")
+        bg = Image.new("RGB", rgb_img.size, (255, 255, 255))
+        diff = ImageChops.difference(rgb_img, bg).point(lambda px: 255 if px > 15 else 0)
+        bbox = diff.getbbox()
+        if bbox:
+            bw = bbox[2] - bbox[0]
+            bh = bbox[3] - bbox[1]
+            if bw >= 80 and bh >= 80 and (bw < rgb_img.width * 0.95 or bh < rgb_img.height * 0.95):
+                pad_px = 6
+                crop_box = (
+                    max(0, bbox[0] - pad_px),
+                    max(0, bbox[1] - pad_px),
+                    min(rgb_img.width, bbox[2] + pad_px),
+                    min(rgb_img.height, bbox[3] + pad_px),
+                )
+                img = img.crop(crop_box)
+    except Exception:
+        pass
+
+    # Auto-rotasi foto resi landscape yang melebar agar memenuhi cetakan 100mm x 150mm
+    if img.width > img.height * 1.25:
+        img = img.rotate(-90, expand=True)
 
     # Optimalkan resolusi agar tetap tajam untuk printer thermal 300 DPI (~1200px) namun ukuran PDF jauh lebih kecil
     if max(img.size) > 1280:
