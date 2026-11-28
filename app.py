@@ -7,7 +7,7 @@ Fitur Unggulan:
 2. 📦 Multi-Item dalam 1 Resi (Orderan Campuran / Bundle Produk Sekaligus)
 3. ⏰ Auto-Briefing Pagi (08:00 WIB) & Rekap Tutup Buku Sore (17:00 WIB)
 4. 📊 Ekspor Laporan Excel (.xlsx) 2-Tab Berwarna Langsung ke Chat Telegram
-5. 🔄 Konversi Otomatis Satuan Kemasan (Lusin x12, Kodi x20, Box x10, Dus x24 -> Pcs)
+5. 🔄 Konversi Otomatis Satuan Kemasan (Lusin x12, Kodi x20, Box Garaga/Arjuna x5, Box G-MAX/V-MAX x10, Dus x24 -> Pcs)
 6. 🎛️ Pemisahan Mode (Grup Khusus Pantau & Resi, Japri Khusus Panel Tombol Admin)
 7. 🌐 Telegram Mini App (Web Panel Visual Interaktif di dalam Telegram / Browser)
 8. 🔄 Koreksi Stock Opname (Penyesuaian Selisih Fisik Gudang dengan Alasan)
@@ -441,6 +441,29 @@ app = Flask(
 # =============================================================================
 # 2. HELPER: REGEX EKSTRAKSI KUANTITAS (QTY) & SATUAN KEMASAN
 # =============================================================================
+BOX_PCS_BY_SKU: Dict[str, int] = {
+    "MHPD 024": 5,   # ARJUNA: 1 box = 5 pcs
+    "MHPD 025": 5,   # GARAGA: 1 box = 5 pcs
+    "MHPD 022": 10,  # G-MAX: 1 box = 10 pcs
+    "MHPD 023": 10,  # V-MAX: 1 box = 10 pcs
+    "MHPD 027": 10,  # G-MAX SACHET: 1 box = 10 pcs
+    "MHPD 028": 10,  # V-MAX SACHET: 1 box = 10 pcs
+}
+
+
+def get_box_pcs_for_product(kode_sku: str = "", text: str = "") -> int:
+    """Mengembalikan jumlah pcs per 1 box berdasarkan kode SKU atau nama produk."""
+    clean_sku = (kode_sku or "").strip().upper()
+    if clean_sku in BOX_PCS_BY_SKU:
+        return BOX_PCS_BY_SKU[clean_sku]
+    txt = (text or "").lower()
+    if re.search(r'\b(garaga|arjuna)\b', txt):
+        return 5
+    if re.search(r'\b(g-?max|v-?max)\b', txt):
+        return 10
+    return 10
+
+
 def extract_qty_from_text(text: str, kode_sku: str = "") -> int:
     """
     Mengekstrak kuantitas (QTY) dari teks pesan seller dengan cerdas dan
@@ -448,9 +471,11 @@ def extract_qty_from_text(text: str, kode_sku: str = "") -> int:
     - 1 Lusin = 12 pcs
     - 1 Kodi = 20 pcs
     - 1 Dus / Karton = 24 pcs
-    - 1 Box / Kotak G-MAX (MHPD 027) = 10 sachet/pcs
-    - 1 Box / Kotak V-MAX (MHPD 028) = 10 sachet/pcs
-    - 1 Box umum = 10 pcs
+    - 1 Box / Kotak GARAGA (MHPD 025) = 5 pcs
+    - 1 Box / Kotak ARJUNA (MHPD 024) = 5 pcs
+    - 1 Box / Kotak G-MAX (MHPD 022 / MHPD 027) = 10 pcs
+    - 1 Box / Kotak V-MAX (MHPD 023 / MHPD 028) = 10 pcs
+    - 1 Box umum lainnya = 10 pcs
     """
     if not text:
         return 1
@@ -472,20 +497,30 @@ def extract_qty_from_text(text: str, kode_sku: str = "") -> int:
     if match_dus:
         return max(1, int(match_dus.group(1)) * 24)
 
-    # 4. Cek satuan Box / Kotak (10 pcs per box)
+    # 4. Cek satuan Box / Kotak (Garaga & Arjuna = 5 pcs/box; G-MAX & V-MAX = 10 pcs/box)
     match_box = re.search(r'(\d+)\s*(?:box|kotak)\b', clean_text)
     if match_box:
         box_count = int(match_box.group(1))
-        return max(1, box_count * 10)
+        pcs_per_box = get_box_pcs_for_product(kode_sku=kode_sku, text=clean_text)
+        return max(1, box_count * pcs_per_box)
 
-    # 5. Angka yang diikuti satuan kuantitas standar
+    # 5. Angka yang diikuti satuan kuantitas standar (abaikan deskripsi produk 'isi N sachet' bila ada satuan lain)
+    text_no_isi = re.sub(
+        r'\bisi\s+\d+\s*(?:sachet|saset|pcs|pc|kapsul|tablet|butir)\b',
+        ' ',
+        clean_text,
+        flags=re.IGNORECASE
+    )
     unit_pattern = (
         r'(?:^|\s|[x*])(\d+)\s*'
-        r'(?:pcs|pc|buah|biji|item|pack|paket|btl|botol|sachet|sak|lembar|pasang)\b'
+        r'(?:pcs|pc|buah|biji|item|pack|paket|btl|botol|sachet|saset|sak|lembar|pasang)\b'
     )
-    match_unit = re.search(unit_pattern, clean_text, re.IGNORECASE)
+    match_unit = re.search(unit_pattern, text_no_isi, re.IGNORECASE)
     if match_unit:
         return max(1, int(match_unit.group(1)))
+    match_unit_orig = re.search(unit_pattern, clean_text, re.IGNORECASE)
+    if match_unit_orig:
+        return max(1, int(match_unit_orig.group(1)))
 
     # 6. Angka setelah keyword jumlah / perkalian
     keyword_pattern = r'(?:qty|jumlah|total|ambil|x|\*)\s*[:=]?\s*(\d+)\b'
@@ -2928,11 +2963,16 @@ class GeminiNormalizer:
             "ATURAN KONVERSI SATUAN KEMASAN KE PCS:\n"
             "- 1 lusin = 12 pcs (misal: '2 lusin Bio Binahong' -> qty = 24 pcs)\n"
             "- 1 kodi = 20 pcs\n"
-            "- 1 box / kotak G-MAX (MHPD 027) = 10 sachet/pcs (misal: '1 box G-MAX' -> qty = 10 pcs, '2 box' -> qty = 20 pcs)\n"
-            "- 1 box / kotak V-MAX (MHPD 028) = 10 sachet/pcs\n"
-            "- 1 box / kotak umum = 10 pcs\n"
+            "- 1 box / kotak GARAGA (MHPD 025) = 5 pcs/sachet (misal: '1 box Garaga' -> qty = 5 pcs, '2 box Garaga' -> qty = 10 pcs)\n"
+            "- 1 box / kotak ARJUNA (MHPD 024) = 5 pcs/sachet (misal: '1 box Arjuna' -> qty = 5 pcs, '2 box Arjuna' -> qty = 10 pcs)\n"
+            "- 1 box / kotak G-MAX (MHPD 022 / MHPD 027) = 10 pcs/sachet (misal: '1 box G-MAX' -> qty = 10 pcs, '2 box G-MAX' -> qty = 20 pcs)\n"
+            "- 1 box / kotak V-MAX (MHPD 023 / MHPD 028) = 10 pcs/sachet (misal: '1 box V-MAX' -> qty = 10 pcs, '2 box V-MAX' -> qty = 20 pcs)\n"
+            "- 1 box / kotak umum lainnya = 10 pcs\n"
             "- 1 dus / karton = 24 pcs\n"
-            "- Satuan botol, kapsul, tube, sachet, pcs, buah, pack = dihitung per satuan (1 unit = 1 pcs)\n\n"
+            "- Satuan botol, kapsul, tube, sachet, pcs, buah, pack = dihitung per satuan (1 unit = 1 pcs). "
+            "PENTING: Bedakan teks deskripsi judul produk (misal 'isi 5 sachet' atau '10 sachet') dengan jumlah beli/varian yang dipesan! "
+            "Jika order berupa box (misal '1 box Garaga' / '1 box Arjuna'), konversi mengikuti isi box (Garaga/Arjuna = 5 pcs/box; G-MAX/V-MAX = 10 pcs/box). "
+            "Jika order berupa eceran (misal '3 pcs' atau '3 sachet'), gunakan jumlah eceran tersebut.\n\n"
             "ATURAN EKSTRAKSI RESI, NAMA FILE, MULTI-HALAMAN & MULTI-ITEM:\n"
             "1. Ekstrak 'no_resi' dari teks/dokumen/nama file resi jika ada (misal nomor resi Anteraja, SPX, J&T, SiCepat, JNE, dsb). Jika tidak ada resi, isi string kosong \"\".\n"
             "2. Ekstrak 'kurir' (nama ekspedisi/kurir, contoh: 'SPX', 'J&T', 'SiCepat', 'JNE', 'GoSend', 'GrabExpress', 'Anteraja', 'Paxel', 'Lion Parcel', dsb). Jika tidak terdeteksi, isi \"\".\n"
@@ -4365,7 +4405,6 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     # FITUR RESTOK MASUK ADMIN & BROADCAST OTOMATIS KE GRUP
     # -------------------------------------------------------------------------
     if clean_text.startswith("/restok") or clean_text.startswith("restok"):
-        qty_masuk = extract_qty_from_text(pesan_seller)
         clean_target = re.sub(r"^/restok\b|^restok\b", "", pesan_seller, flags=re.IGNORECASE).strip()
         clean_target = re.sub(r"\b\d+\s*(?:pcs|pc|buah|btl|botol|pack|box|dus|lusin)?\b", "", clean_target, flags=re.IGNORECASE).strip()
         clean_target = re.sub(r"pin=\S+", "", clean_target, flags=re.IGNORECASE).strip()
@@ -4389,6 +4428,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             )
             return False, "restok_unknown_sku", {}
 
+        qty_masuk = extract_qty_from_text(pesan_seller, kode_sku=target_sku)
         nama_resmi = sheets_manager.get_nama_standar_by_sku(target_sku)
         current_qty, new_qty, _, _ = sheets_manager.update_or_create_stok(target_sku, qty_masuk, action="MASUK")
         sheets_manager.record_mutasi(
