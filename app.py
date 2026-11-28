@@ -84,7 +84,7 @@ ADMIN_TELEGRAM_IDS = [
 if not SUPERADMIN_TELEGRAM_IDS and ADMIN_TELEGRAM_IDS:
     SUPERADMIN_TELEGRAM_IDS = [ADMIN_TELEGRAM_IDS[0]]
 
-ADMIN_PIN = os.getenv("ADMIN_PIN", "1234").strip()
+ADMIN_PIN = os.getenv("ADMIN_PIN", "1717").strip()
 ADMIN_PHONE_NUMBERS = [
     re.sub(r"\D", "", x) for x in os.getenv("ADMIN_PHONE_NUMBERS", "").split(",") if x.strip()
 ]
@@ -249,7 +249,7 @@ def is_user_authorized(user_id: int) -> bool:
 def verify_and_login_pin(user_id: int, user_name: str, input_text: str) -> bool:
     """
     Mengecek apakah teks yang dikirim adalah PIN yang benar.
-    Mendukung format: '1234', '/login 1234', '/pin 1234', 'pin=1234', 'pin: 1234'.
+    Mendukung format: '1717', '/login 1717', '/pin 1717', 'pin=1717', 'pin: 1717'.
     """
     clean_text = input_text.strip().lower()
     for prefix in ["/login", "/pin", "pin=", "pin:"]:
@@ -391,7 +391,8 @@ def check_is_admin(user_id: int, text: str = "") -> bool:
     """Wrapper kompatibilitas untuk memeriksa otorisasi admin."""
     if is_user_authorized(user_id):
         return True
-    if ADMIN_PIN and (ADMIN_PIN.lower() in text.lower() or f"pin={ADMIN_PIN}".lower() in text.lower()):
+    active_pin = get_current_pin()
+    if active_pin and (active_pin.lower() in text.lower() or f"pin={active_pin}".lower() in text.lower()):
         return True
     return False
 
@@ -4876,7 +4877,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 "Sesi kendali Anda telah diakhiri.\n\n"
                 "🔑 Silakan masukkan <b>PIN Admin</b> kembali untuk membuka menu kendali:\n"
-                "<i>(Contoh: <code>1234</code>)</i>"
+                "<i>(Ketik langsung angka PIN atau <code>/pin [PIN]</code>)</i>"
             )
             telegram_client.send_message(chat_id, lock_msg, reply_to_message_id=message_id, parse_mode="HTML")
             return True, "admin_logged_out", {}
@@ -5097,7 +5098,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
                 f"Halo <b>{user_name}</b>!\n"
                 f"Chat bot pribadi ini diproteksi khusus untuk pengelolaan stok gudang internal.\n\n"
                 f"🔑 <b>Silakan masukkan PIN Admin</b> untuk membuka menu kendali:\n"
-                f"<i>(Cukup ketik PIN Anda langsung di chat ini, contoh: <code>1234</code>)</i>\n\n"
+                f"<i>(Cukup ketik angka PIN Anda langsung di chat ini atau <code>/pin [PIN]</code>)</i>\n\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🆔 <b>ID Telegram Anda:</b> <code>{user_id}</code>\n"
                 f"<i>(ID ini dapat didaftarkan langsung oleh Owner ke sistem)</i>"

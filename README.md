@@ -85,7 +85,7 @@ Proyek ini telah dikonfigurasi penuh untuk deployment **Vercel Serverless Functi
    - `GOOGLE_SERVICE_ACCOUNT_JSON` : **(Penting)** Buka file `credentials.json` di komputer Anda, copy **seluruh isi teks JSON-nya**, lalu paste di sini sebagai nilainya.
    - `SUPERADMIN_TELEGRAM_IDS` : ID Telegram Owner (contoh: `8979934843`).
    - `ADMIN_TELEGRAM_IDS` : ID Telegram Admin (contoh: `7957273991`).
-   - `ADMIN_PIN` : PIN akses admin (contoh: `1234`).
+   - `ADMIN_PIN` : PIN akses admin (default: `1717`).
    - `WEB_APP_URL` : `https://<domain-anda>.vercel.app/panel`
 4. **Klik Deploy:** Tunggu proses build selesai hingga Vercel memberikan domain HTTPS publik (misal: `https://mh-gudang.vercel.app`).
 5. **Daftarkan Webhook Telegram (1-Klik):**
