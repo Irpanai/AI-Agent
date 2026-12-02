@@ -398,6 +398,14 @@ def check_is_admin(user_id: int, text: str = "") -> bool:
 
 
 # Helper Manajemen Grup Aktif untuk Broadcast Otomatis
+def normalize_warehouse_name(name: str = "") -> str:
+    """Menyeragamkan nama gudang/cabang (kosong/'UTAMA'/'MAIN' -> 'PUSAT')."""
+    clean = re.sub(r"\s+", " ", (name or "").strip()).upper()
+    if not clean or clean in ("UTAMA", "MAIN", "PRIMARY", "GUDANG UTAMA", "GUDANG PUSAT"):
+        return "PUSAT"
+    return clean
+
+
 def save_active_group(chat_id: int, title: str = ""):
     """Menyimpan ID grup Telegram aktif agar bisa menerima briefing pagi, rekap sore, dan info restok."""
     try:
@@ -411,6 +419,7 @@ def save_active_group(chat_id: int, title: str = ""):
             groups[chat_key] = {
                 "chat_id": chat_id,
                 "title": title or "Grup Gudang",
+                "warehouse": "PUSAT",
                 "registered_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
             with open(ACTIVE_GROUPS_FILE, "w", encoding="utf-8") as f:
@@ -418,6 +427,44 @@ def save_active_group(chat_id: int, title: str = ""):
             logger.info(f"Grup baru terdaftar untuk broadcast: {title} ({chat_id})")
     except Exception as e:
         logger.warning(f"Gagal menyimpan active group: {e}")
+
+
+def get_group_warehouse(chat_id: Optional[int]) -> str:
+    """Mengambil nama gudang/cabang yang terhubung ke grup Telegram (default 'PUSAT')."""
+    if not chat_id:
+        return "PUSAT"
+    try:
+        if os.path.exists(ACTIVE_GROUPS_FILE):
+            with open(ACTIVE_GROUPS_FILE, "r", encoding="utf-8") as f:
+                groups = json.load(f)
+            entry = groups.get(str(chat_id), {})
+            return normalize_warehouse_name(entry.get("warehouse", "PUSAT"))
+    except Exception:
+        pass
+    return "PUSAT"
+
+
+def set_group_warehouse(chat_id: int, warehouse_name: str, title: str = "") -> str:
+    """Menghubungkan grup Telegram tertentu ke gudang/cabang tertentu."""
+    wh = normalize_warehouse_name(warehouse_name)
+    try:
+        groups = {}
+        if os.path.exists(ACTIVE_GROUPS_FILE):
+            with open(ACTIVE_GROUPS_FILE, "r", encoding="utf-8") as f:
+                groups = json.load(f)
+        chat_key = str(chat_id)
+        if chat_key not in groups:
+            groups[chat_key] = {
+                "chat_id": chat_id,
+                "title": title or f"Grup {chat_id}",
+                "registered_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+        groups[chat_key]["warehouse"] = wh
+        with open(ACTIVE_GROUPS_FILE, "w", encoding="utf-8") as f:
+            json.dump(groups, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"Gagal set gudang grup {chat_id}: {e}")
+    return wh
 
 
 def get_active_group_ids() -> List[int]:
@@ -738,6 +785,29 @@ def normalize_courier_label(
     if lay_up in ("HEMAT", "REGULER", "NEXT DAY", "KARGO"):
         return "Shopee / Ekspedisi Lainnya"
     return "Ekspedisi Lainnya"
+
+
+def extract_batas_kirim_from_text(text: str) -> str:
+    """Mengekstrak tanggal Batas Kirim / Ship By dari teks resi ke format YYYY-MM-DD."""
+    if not text:
+        return ""
+    patterns = [
+        r'(?:batas\s*kirim|kirim\s*sebelum|ship\s*by|pick\s*up\s*sebelum)\s*[:\-]?\s*(\d{2})[-/](\d{2})[-/](\d{4})',
+        r'(?:batas\s*kirim|kirim\s*sebelum|ship\s*by|pick\s*up\s*sebelum)\s*[:\-]?\s*(\d{4})[-/](\d{2})[-/](\d{2})',
+    ]
+    for idx, pat in enumerate(patterns):
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            if idx == 0:
+                dd, mm_val, yyyy = m.groups()
+            else:
+                yyyy, mm_val, dd = m.groups()
+            try:
+                dt = datetime(int(yyyy), int(mm_val), int(dd))
+                return dt.strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+    return ""
 
 
 # =============================================================================
@@ -2120,9 +2190,11 @@ class GoogleSheetsManager:
 
     TAB_MASTER = "Master_Barang"
     TAB_STOK = "Stok_Barang"
+    TAB_STOK_CABANG = "Stok_Cabang"
     TAB_KAMUS = "Kamus_Alias"
     TAB_MUTASI = "Riwayat_Mutasi"
     TAB_ANTRIAN_CETAK = "Antrian_Cetak"
+    DEFAULT_MIN_STOK = 10
 
     def __init__(self, creds_path: str, spreadsheet_target: str):
         self.creds_path = creds_path
@@ -2137,6 +2209,9 @@ class GoogleSheetsManager:
 
         self._master_cache: Optional[Dict[str, str]] = None
         self._master_cache_time: float = 0.0
+
+        self._min_stok_cache: Optional[Dict[str, int]] = None
+        self._min_stok_cache_time: float = 0.0
 
         self._stok_cache: Optional[Dict[str, int]] = None
         self._stok_cache_time: float = 0.0
@@ -2289,6 +2364,79 @@ class GoogleSheetsManager:
             logger.warning(f"Gagal refresh master barang: {e}")
             return self._master_cache or {}
 
+    def _get_min_stok_map(self) -> Dict[str, int]:
+        """Mengambil mapping SKU -> ambang batas Min_Stok dari kolom ke-3 Master_Barang (cache 5 menit)."""
+        now = time.time()
+        if self._min_stok_cache is not None and (now - self._min_stok_cache_time) < 300:
+            return self._min_stok_cache
+
+        def _fetch():
+            ws = self.get_worksheet(self.TAB_MASTER)
+            records = ws.get_all_values()
+            ms_map: Dict[str, int] = {}
+            for r in records[1:]:
+                if len(r) >= 1 and r[0].strip():
+                    sku = r[0].strip().upper()
+                    val = self.DEFAULT_MIN_STOK
+                    if len(r) >= 3 and r[2].strip().isdigit():
+                        val = max(1, int(r[2].strip()))
+                    ms_map[sku] = val
+            return ms_map
+
+        try:
+            ms_map = self._execute_with_retry(_fetch)
+            self._min_stok_cache = ms_map
+            self._min_stok_cache_time = now
+            return ms_map
+        except Exception as e:
+            logger.warning(f"Gagal refresh min stok map: {e}")
+            return self._min_stok_cache or {}
+
+    def get_min_stok(self, kode_sku: str) -> int:
+        clean_sku = (kode_sku or "").strip().upper()
+        return self._get_min_stok_map().get(clean_sku, self.DEFAULT_MIN_STOK)
+
+    def set_min_stok(self, kode_sku: str, min_stok: int) -> Tuple[bool, str, int]:
+        """Mengatur ambang batas minimum stok per SKU pada kolom ke-3 Master_Barang."""
+        clean_sku = (kode_sku or "").strip().upper()
+        target_val = max(1, int(min_stok))
+
+        def _set():
+            ws = self.get_worksheet(self.TAB_MASTER)
+            if ws.col_count < 3:
+                ws.add_cols(3 - ws.col_count)
+            records = ws.get_all_values()
+            if records and (len(records[0]) < 3 or not records[0][2].strip()):
+                ws.update_cell(1, 3, "Min_Stok")
+            for idx, r in enumerate(records[1:], start=2):
+                if r and r[0].strip().upper() == clean_sku:
+                    ws.update_cell(idx, 3, target_val)
+                    self._min_stok_cache = None
+                    nama = r[1].strip() if len(r) >= 2 else clean_sku
+                    return True, nama, target_val
+            return False, clean_sku, target_val
+
+        return self._execute_with_retry(_set)
+
+    def resolve_sku_input(self, raw_sku_or_alias: str) -> Optional[str]:
+        """Menyelesaikan input SKU (termasuk format tanpa spasi 'MHPD021' atau Kamus Alias)."""
+        raw = (raw_sku_or_alias or "").strip()
+        if not raw:
+            return None
+        cand = re.sub(r"\s+", " ", raw).upper()
+        m_map = self._get_master_map()
+        if cand in m_map:
+            return cand
+        m_compact = re.fullmatch(r"([A-Za-z]+)(\d+)", cand)
+        if m_compact:
+            spaced = f"{m_compact.group(1)} {m_compact.group(2)}"
+            if spaced in m_map:
+                return spaced
+        alias_sku = self.search_kamus_alias(raw)
+        if alias_sku:
+            return alias_sku.strip().upper()
+        return None
+
     def get_master_barang_reference(self) -> str:
         m_map = self._get_master_map()
         if not m_map:
@@ -2378,30 +2526,76 @@ class GoogleSheetsManager:
 
         return self._execute_with_retry(_check)
 
+    def _get_or_create_branch_ws(self):
+        try:
+            return self.get_worksheet(self.TAB_STOK_CABANG)
+        except gspread.exceptions.WorksheetNotFound:
+            ws = self.spreadsheet.add_worksheet(title=self.TAB_STOK_CABANG, rows=1000, cols=5)
+            self._worksheets[self.TAB_STOK_CABANG] = ws
+            ws.append_row(["Kode_SKU", "Nama_Gudang", "Qty", "Updated_At"])
+            return ws
+
     def update_or_create_stok(
         self,
         kode_sku: str,
         qty: int,
-        action: str = "KELUAR"
+        action: str = "KELUAR",
+        warehouse: str = "PUSAT"
     ) -> Tuple[int, int, bool, bool]:
-        def _update():
-            ws = self.get_worksheet(self.TAB_STOK)
-            records = ws.get_all_values()
+        wh = normalize_warehouse_name(warehouse)
 
+        def _update():
+            clean_sku = kode_sku.strip().upper()
+            is_stok_kurang = False
+            now_str = datetime.now(timezone(timedelta(hours=8))).strftime("%d/%m/%Y %H:%M:%S")
+
+            if wh == "PUSAT":
+                ws = self.get_worksheet(self.TAB_STOK)
+                records = ws.get_all_values()
+                target_row = None
+                current_qty = 0
+                for index, row in enumerate(records[1:], start=2):
+                    if len(row) >= 1 and row[0].strip().upper() == clean_sku:
+                        target_row = index
+                        try:
+                            current_qty = int(row[1]) if len(row) >= 2 and row[1].strip() else 0
+                        except ValueError:
+                            current_qty = 0
+                        break
+
+                if action.upper() == "KELUAR":
+                    if current_qty < qty:
+                        is_stok_kurang = True
+                    new_qty = max(0, current_qty - qty)
+                else:
+                    new_qty = current_qty + qty
+
+                if target_row:
+                    ws.update_cell(target_row, 2, new_qty)
+                    logger.info(f"Stok PUSAT diupdate ({action}): SKU {clean_sku} dari {current_qty} -> {new_qty}")
+                else:
+                    ws.append_row([clean_sku, new_qty])
+                    logger.info(f"SKU baru di Stok_Barang: SKU {clean_sku}, Stok: {new_qty}")
+
+                if self._stok_cache is not None:
+                    self._stok_cache[clean_sku] = new_qty
+                    self._stok_cache_time = time.time()
+
+                return current_qty, new_qty, is_stok_kurang, (target_row is None)
+
+            ws_branch = self._get_or_create_branch_ws()
+            records = ws_branch.get_all_values()
             target_row = None
             current_qty = 0
-            clean_sku = kode_sku.strip().upper()
-
             for index, row in enumerate(records[1:], start=2):
-                if len(row) >= 1 and row[0].strip().upper() == clean_sku:
+                if len(row) >= 2 and row[0].strip().upper() == clean_sku and normalize_warehouse_name(row[1]) == wh:
                     target_row = index
                     try:
-                        current_qty = int(row[1]) if len(row) >= 2 and row[1].strip() else 0
+                        current_qty = int(row[2]) if len(row) >= 3 and row[2].strip() else 0
                     except ValueError:
                         current_qty = 0
                     break
 
-            is_stok_kurang = False
             if action.upper() == "KELUAR":
                 if current_qty < qty:
                     is_stok_kurang = True
@@ -2410,19 +2604,124 @@ class GoogleSheetsManager:
                 new_qty = current_qty + qty
 
             if target_row:
-                ws.update_cell(target_row, 2, new_qty)
-                logger.info(f"Stok diupdate ({action}): SKU {clean_sku} dari {current_qty} -> {new_qty}")
+                ws_branch.update_cells([
+                    gspread.Cell(row=target_row, col=3, value=new_qty),
+                    gspread.Cell(row=target_row, col=4, value=now_str),
+                ])
             else:
-                ws.append_row([clean_sku, new_qty])
-                logger.info(f"SKU baru di Stok_Barang: SKU {clean_sku}, Stok: {new_qty}")
+                ws_branch.append_row([clean_sku, wh, new_qty, now_str])
 
-            if self._stok_cache is not None:
-                self._stok_cache[clean_sku] = new_qty
-                self._stok_cache_time = time.time()
-
+            logger.info(f"Stok {wh} diupdate ({action}): SKU {clean_sku} dari {current_qty} -> {new_qty}")
             return current_qty, new_qty, is_stok_kurang, (target_row is None)
 
         return self._execute_with_retry(_update)
+
+    def get_warehouse_stock_map(self) -> Dict[str, Dict[str, int]]:
+        """Mengembalikan map {NAMA_GUDANG: {SKU: qty}} untuk PUSAT (Stok_Barang) dan semua cabang (Stok_Cabang)."""
+        def _get_map():
+            wh_map: Dict[str, Dict[str, int]] = {"PUSAT": {}}
+            ws_stok = self.get_worksheet(self.TAB_STOK)
+            for r in ws_stok.get_all_values()[1:]:
+                if len(r) >= 2 and r[0].strip():
+                    sku = r[0].strip().upper()
+                    try:
+                        wh_map["PUSAT"][sku] = int(r[1]) if r[1].strip() else 0
+                    except ValueError:
+                        wh_map["PUSAT"][sku] = 0
+
+            try:
+                ws_branch = self.get_worksheet(self.TAB_STOK_CABANG)
+                for r in ws_branch.get_all_values()[1:]:
+                    if len(r) >= 3 and r[0].strip() and r[1].strip():
+                        sku = r[0].strip().upper()
+                        wh = normalize_warehouse_name(r[1])
+                        if wh == "PUSAT":
+                            continue
+                        try:
+                            qty = int(r[2]) if r[2].strip() else 0
+                        except ValueError:
+                            qty = 0
+                        wh_map.setdefault(wh, {})[sku] = qty
+            except gspread.exceptions.WorksheetNotFound:
+                pass
+            return wh_map
+
+        return self._execute_with_retry(_get_map)
+
+    def get_multi_warehouse_overview(self, warehouse_filter: Optional[str] = None) -> str:
+        """Memformat ringkasan stok per gudang/cabang."""
+        wh_map = self.get_warehouse_stock_map()
+        master_map = self._get_master_map()
+        target_wh = normalize_warehouse_name(warehouse_filter) if warehouse_filter else None
+
+        if target_wh and target_wh not in wh_map:
+            avail = ", ".join(f"<code>{k}</code>" for k in wh_map.keys())
+            return f"🏢 Gudang <b>{target_wh}</b> belum memiliki data stok.\nGudang aktif: {avail}"
+
+        selected = {target_wh: wh_map[target_wh]} if target_wh else wh_map
+        lines = ["🏢 <b>STOK MULTI-GUDANG / CABANG:</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+        for wh_name, sku_dict in selected.items():
+            total_pcs = sum(sku_dict.values())
+            lines.append(f"\n📍 <b>Gudang {wh_name}</b> <i>({len(sku_dict)} SKU | Total {total_pcs} pcs)</i>:")
+            if not sku_dict:
+                lines.append("  • <i>(Kosong)</i>")
+                continue
+            for sku, qty in sku_dict.items():
+                nama = master_map.get(sku, sku)
+                min_s = self.get_min_stok(sku)
+                warn = " ⚠️" if wh_name == "PUSAT" and qty < min_s else ""
+                lines.append(f"  • <code>[{sku}]</code> {nama}: <b>{qty} pcs</b>{warn}")
+        lines.append("\n━━━━━━━━━━━━━━━━━━━━━━")
+        lines.append("💡 <i>Transfer antar gudang (Admin):</i>\n<code>/transfer_stok [SKU] [QTY] [DARI] [KE]</code>")
+        return "\n".join(lines)
+
+    def transfer_stok_between_warehouses(
+        self,
+        kode_sku: str,
+        qty: int,
+        src_wh: str,
+        dst_wh: str,
+        alasan: str = "",
+        admin_name: str = "Admin"
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Memindahkan stok antar gudang/cabang dan mencatat mutasi TRANSFER."""
+        clean_sku = (kode_sku or "").strip().upper()
+        src = normalize_warehouse_name(src_wh)
+        dst = normalize_warehouse_name(dst_wh)
+        if qty <= 0:
+            return False, "Qty transfer harus lebih besar dari 0.", {}
+        if src == dst:
+            return False, f"Gudang asal dan tujuan sama-sama <b>{src}</b>.", {}
+
+        nama_barang = self.get_nama_standar_by_sku(clean_sku)
+        if clean_sku not in self._get_master_map():
+            return False, f"SKU <code>{clean_sku}</code> tidak terdaftar di Master_Barang.", {}
+
+        wh_map = self.get_warehouse_stock_map()
+        src_cur = wh_map.get(src, {}).get(clean_sku, 0)
+        if src_cur < qty:
+            return False, (
+                f"Stok <b>[{clean_sku}] {nama_barang}</b> di gudang <b>{src}</b> tidak mencukupi "
+                f"(tersedia <b>{src_cur} pcs</b>, diminta <b>{qty} pcs</b>)."
+            ), {}
+
+        _, src_new, _, _ = self.update_or_create_stok(clean_sku, qty, action="KELUAR", warehouse=src)
+        dst_cur, dst_new, _, _ = self.update_or_create_stok(clean_sku, qty, action="MASUK", warehouse=dst)
+        ket = f"Transfer {src} -> {dst} ({qty} pcs)" + (f" | {alasan.strip()}" if alasan.strip() else "")
+        self.record_mutasi(
+            tipe="TRANSFER",
+            kode_sku=clean_sku,
+            nama_barang=nama_barang,
+            qty=qty,
+            sisa_stok=src_new,
+            pengirim=admin_name,
+            keterangan=ket
+        )
+        return True, "ok", {
+            "sku": clean_sku, "nama": nama_barang, "qty": qty,
+            "src": src, "src_old": src_cur, "src_new": src_new,
+            "dst": dst, "dst_old": dst_cur, "dst_new": dst_new
+        }
 
     def perform_stock_opname(
         self,
@@ -2532,23 +2831,29 @@ class GoogleSheetsManager:
 
         return self._execute_with_retry(_record)
 
-    def add_master_sku(self, kode_sku: str, nama_standar: str, stok_awal: int = 0) -> bool:
+    def add_master_sku(self, kode_sku: str, nama_standar: str, stok_awal: int = 0, min_stok: int = 10) -> bool:
         def _add():
             clean_sku = kode_sku.strip().upper()
             clean_nama = nama_standar.strip()
+            clean_min = max(1, int(min_stok or self.DEFAULT_MIN_STOK))
 
             ws_master = self.get_worksheet(self.TAB_MASTER)
+            if ws_master.col_count < 3:
+                ws_master.add_cols(3 - ws_master.col_count)
             records = ws_master.get_all_values()
+            if records and (len(records[0]) < 3 or not records[0][2].strip()):
+                ws_master.update_cell(1, 3, "Min_Stok")
             for row in records[1:]:
                 if len(row) >= 1 and row[0].strip().upper() == clean_sku:
                     return False
 
-            ws_master.append_row([clean_sku, clean_nama])
+            ws_master.append_row([clean_sku, clean_nama, clean_min])
 
             ws_stok = self.get_worksheet(self.TAB_STOK)
             ws_stok.append_row([clean_sku, max(0, stok_awal)])
 
             self._master_cache = None
+            self._min_stok_cache = None
             self._stok_cache = None
 
             if stok_awal > 0:
@@ -2570,9 +2875,8 @@ class GoogleSheetsManager:
             ws_stok = self.spreadsheet.worksheet(self.TAB_STOK)
             stok_records = ws_stok.get_all_values()
 
-            ws_master = self.spreadsheet.worksheet(self.TAB_MASTER)
-            master_records = ws_master.get_all_values()
-            nama_map = {r[0].strip().upper(): r[1].strip() for r in master_records[1:] if len(r) >= 2}
+            nama_map = self._get_master_map()
+            min_map = self._get_min_stok_map()
 
             low_stock_items = []
             for row in stok_records[1:]:
@@ -2580,9 +2884,10 @@ class GoogleSheetsManager:
                     sku = row[0].strip().upper()
                     try:
                         sisa = int(row[1]) if row[1].strip() else 0
-                        if sisa < 10:
+                        min_s = min_map.get(sku, self.DEFAULT_MIN_STOK)
+                        if sisa < min_s:
                             nama = nama_map.get(sku, sku)
-                            low_stock_items.append((sku, nama, sisa))
+                            low_stock_items.append((sku, nama, sisa, min_s))
                     except ValueError:
                         pass
 
@@ -2598,12 +2903,17 @@ class GoogleSheetsManager:
             ]
 
             if low_stock_items:
-                msg_lines.append(f"⚠️ <b>Catatan: Ada {len(low_stock_items)} barang yang stoknya kritis (&lt; 10 pcs):</b>")
-                for sku, nama, sisa in low_stock_items:
-                    msg_lines.append(f"• <b>{sku}</b> ({nama}: sisa <b>{sisa} pcs</b>)")
+                msg_lines.append(f"⚠️ <b>Catatan: Ada {len(low_stock_items)} barang di bawah ambang Min Stok:</b>")
+                for sku, nama, sisa, min_s in low_stock_items:
+                    msg_lines.append(f"• <b>{sku}</b> ({nama}: sisa <b>{sisa} pcs</b> / Min: {min_s})")
                 msg_lines.append("\n<i>Mohon tim admin segera berkoordinasi untuk restok.</i>")
             else:
-                msg_lines.append("✅ <b>Seluruh stok produk dalam kondisi AMAN (&gt;= 10 pcs).</b>")
+                msg_lines.append("✅ <b>Seluruh stok produk dalam kondisi AMAN (di atas Min Stok).</b>")
+
+            deadline_block = self.get_deadline_and_unprinted_summary(compact=True)
+            if deadline_block:
+                msg_lines.append("")
+                msg_lines.append(deadline_block)
 
             msg_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
             msg_lines.append("🚀 <i>Selamat beraktivitas &amp; salam sukses pengiriman!</i>")
@@ -2676,6 +2986,8 @@ class GoogleSheetsManager:
 
             total_keluar_pcs = 0
             total_transaksi_mutasi = 0
+            retur_layak_pcs = 0
+            retur_rusak_pcs = 0
             detail_keluar: Dict[str, Dict[str, Any]] = {}
             manual_order_keys = set()
             manual_courier_stats: Dict[str, int] = {}
@@ -2687,15 +2999,23 @@ class GoogleSheetsManager:
                 if target_date not in row_tanggal and not row_tanggal.startswith(target_date):
                     continue
                 tipe = row[2].strip().upper()
+                try:
+                    qty_row = int(row[5])
+                except ValueError:
+                    qty_row = 0
+
+                if tipe == "RETUR_LAYAK":
+                    retur_layak_pcs += qty_row
+                    continue
+                if tipe == "RETUR_RUSAK":
+                    retur_rusak_pcs += qty_row
+                    continue
                 if tipe != "KELUAR":
                     continue
 
                 sku = row[3].strip().upper()
                 nama = row[4].strip()
-                try:
-                    qty = int(row[5])
-                except ValueError:
-                    qty = 0
+                qty = qty_row
 
                 total_keluar_pcs += qty
                 total_transaksi_mutasi += 1
@@ -2805,6 +3125,19 @@ class GoogleSheetsManager:
 
             if unprinted_count > 0:
                 msg_lines.append(f"\n⚠️ <b>Catatan Packing:</b> Masih ada <b>{unprinted_count} resi</b> berstatus <i>Belum Dicetak</i> di antrian. Pastikan cek ulang sebelum tutup packing.")
+
+            if retur_layak_pcs > 0 or retur_rusak_pcs > 0:
+                ret_parts = []
+                if retur_layak_pcs > 0:
+                    ret_parts.append(f"✅ Layak Jual (+Stok): <b>{retur_layak_pcs} pcs</b>")
+                if retur_rusak_pcs > 0:
+                    ret_parts.append(f"❌ Rusak/Cacat: <b>{retur_rusak_pcs} pcs</b>")
+                msg_lines.append(f"\n↩️ <b>Retur / Batal Hari Ini:</b> {' | '.join(ret_parts)}")
+
+            deadline_block = self.get_deadline_and_unprinted_summary(compact=True)
+            if deadline_block:
+                msg_lines.append("")
+                msg_lines.append(deadline_block)
 
             if is_closing:
                 msg_lines.append("\n━━━━━━━━━━━━━━━━━━━━━━")
@@ -3139,8 +3472,9 @@ class GoogleSheetsManager:
         now = time.time()
         if not force_refresh and self._stok_cache is not None and (now - self._stok_cache_time) < 20:
             master_map = self._get_master_map()
+            min_map = self._get_min_stok_map()
             return [
-                {"sku": sku, "nama": master_map.get(sku, "-"), "qty": qty}
+                {"sku": sku, "nama": master_map.get(sku, "-"), "qty": qty, "min_stok": min_map.get(sku, self.DEFAULT_MIN_STOK)}
                 for sku, qty in self._stok_cache.items()
             ]
 
@@ -3149,6 +3483,7 @@ class GoogleSheetsManager:
             stok_records = ws_stok.get_all_values()
 
             master_map = self._get_master_map()
+            min_map = self._get_min_stok_map()
 
             items = []
             new_stok_map = {}
@@ -3163,7 +3498,8 @@ class GoogleSheetsManager:
                     items.append({
                         "sku": sku,
                         "nama": master_map.get(sku, "-"),
-                        "qty": qty
+                        "qty": qty,
+                        "min_stok": min_map.get(sku, self.DEFAULT_MIN_STOK)
                     })
 
             self._stok_cache = new_stok_map
@@ -3411,7 +3747,7 @@ class GoogleSheetsManager:
                     sku = row[0].strip().upper()
                     try:
                         sisa = int(row[1])
-                        if sisa < 10:
+                        if sisa < self.get_min_stok(sku):
                             low_stock_items.append((sku, sisa))
                     except ValueError:
                         pass
@@ -3480,17 +3816,19 @@ class GoogleSheetsManager:
         if not items:
             return "Belum ada data stok barang."
 
-        lines = ["📦 <b>STATUS SISA STOK GUDANG:</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+        lines = ["📦 <b>STATUS SISA STOK GUDANG (PUSAT):</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
         count = 0
         for item in items:
             sku = item["sku"]
             nama = item["nama"]
             qty = item["qty"]
+            min_s = item.get("min_stok", self.DEFAULT_MIN_STOK)
             if search_query:
                 sq = search_query.lower()
                 if sq not in sku.lower() and sq not in nama.lower():
                     continue
-            lines.append(f"• <b>[{sku}]</b> {nama}: <b>{qty} pcs</b>")
+            warn = f" ⚠️<i>(Min {min_s})</i>" if qty < min_s else ""
+            lines.append(f"• <b>[{sku}]</b> {nama}: <b>{qty} pcs</b>{warn}")
             count += 1
 
         if count == 0 and search_query:
@@ -3529,6 +3867,31 @@ class GoogleSheetsManager:
 
         return self._execute_with_retry(_append)
 
+    @staticmethod
+    def _row_to_queue_item(row_idx: int, row: List[str]) -> Dict[str, Any]:
+        return {
+            "row_idx": row_idx,
+            "queue_id": row[0].strip(),
+            "timestamp": row[1].strip() if len(row) > 1 else "",
+            "tanggal": row[2].strip() if len(row) > 2 else "",
+            "chat_id": row[3].strip() if len(row) > 3 else "",
+            "pengirim": row[4].strip() if len(row) > 4 else "",
+            "file_id": row[5].strip() if len(row) > 5 else "",
+            "mime_type": row[6].strip() if len(row) > 6 else "",
+            "file_name": row[7].strip() if len(row) > 7 else "",
+            "no_resi": row[8].strip() if len(row) > 8 else "",
+            "layanan": (row[9].strip().upper() if len(row) > 9 else "REGULER") or "REGULER",
+            "kurir": row[10].strip() if len(row) > 10 else "",
+            "items_summary": row[11].strip() if len(row) > 11 else "",
+            "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
+            "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
+            "status_cetak": (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM",
+            "orig_msg_id": int(row[15]) if len(row) > 15 and row[15].strip().isdigit() else None,
+            "bot_msg_id": int(row[16]) if len(row) > 16 and row[16].strip().isdigit() else None,
+            "printed_by": row[17].strip() if len(row) > 17 else "",
+            "batas_kirim": row[18].strip() if len(row) > 18 else ""
+        }
+
     def add_print_queue_item(
         self,
         chat_id: int,
@@ -3544,7 +3907,8 @@ class GoogleSheetsManager:
         halaman_label: int = 1,
         queue_id: Optional[str] = None,
         orig_msg_id: Optional[int] = None,
-        bot_msg_id: Optional[int] = None
+        bot_msg_id: Optional[int] = None,
+        batas_kirim: str = ""
     ) -> Optional[str]:
         """Menyimpan metadata, Telegram file_id, & ID pesan resi ke Tab Antrian_Cetak."""
         if not file_id:
@@ -3555,16 +3919,16 @@ class GoogleSheetsManager:
         def _add():
             try:
                 ws = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
-                if ws.col_count < 18:
-                    ws.add_cols(18 - ws.col_count)
+                if ws.col_count < 19:
+                    ws.add_cols(19 - ws.col_count)
             except gspread.exceptions.WorksheetNotFound:
-                ws = self.spreadsheet.add_worksheet(title=self.TAB_ANTRIAN_CETAK, rows=1000, cols=18)
+                ws = self.spreadsheet.add_worksheet(title=self.TAB_ANTRIAN_CETAK, rows=1000, cols=19)
                 self._worksheets[self.TAB_ANTRIAN_CETAK] = ws
                 ws.append_row([
                     "Queue_ID", "Timestamp", "Tanggal", "Chat_ID", "Pengirim",
                     "File_ID", "Mime_Type", "File_Name", "No_Resi", "Layanan",
                     "Kurir", "Ringkasan_Barang", "Jml_Halaman", "Halaman_Label", "Status_Cetak",
-                    "Orig_Msg_ID", "Bot_Msg_ID", "Printed_By"
+                    "Orig_Msg_ID", "Bot_Msg_ID", "Printed_By", "Batas_Kirim"
                 ])
 
             now_wita = datetime.now(timezone(timedelta(hours=8)))
@@ -3586,7 +3950,8 @@ class GoogleSheetsManager:
                 "BELUM",
                 str(orig_msg_id or ""),
                 str(bot_msg_id or ""),
-                ""
+                "",
+                (batas_kirim or "").strip()
             ])
             return queue_id
 
@@ -3620,30 +3985,10 @@ class GoogleSheetsManager:
                 row_tgl = row[2].strip() if len(row) > 2 else ""
                 if target_date not in row_tgl and not row_tgl.startswith(target_date):
                     continue
-                status_cetak = (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM"
-                if only_unprinted and status_cetak == "TERCETAK":
+                item = self._row_to_queue_item(row_idx, row)
+                if only_unprinted and item["status_cetak"] == "TERCETAK":
                     continue
-                items.append({
-                    "row_idx": row_idx,
-                    "queue_id": row[0].strip(),
-                    "timestamp": row[1].strip(),
-                    "tanggal": row_tgl,
-                    "chat_id": row[3].strip(),
-                    "pengirim": row[4].strip(),
-                    "file_id": row[5].strip(),
-                    "mime_type": row[6].strip() if len(row) > 6 else "",
-                    "file_name": row[7].strip() if len(row) > 7 else "",
-                    "no_resi": row[8].strip() if len(row) > 8 else "",
-                    "layanan": (row[9].strip().upper() if len(row) > 9 else "REGULER") or "REGULER",
-                    "kurir": row[10].strip() if len(row) > 10 else "",
-                    "items_summary": row[11].strip() if len(row) > 11 else "",
-                    "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
-                    "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
-                    "status_cetak": status_cetak,
-                    "orig_msg_id": int(row[15]) if len(row) > 15 and row[15].strip().isdigit() else None,
-                    "bot_msg_id": int(row[16]) if len(row) > 16 and row[16].strip().isdigit() else None,
-                    "printed_by": row[17].strip() if len(row) > 17 else ""
-                })
+                items.append(item)
             return items
 
         return self._execute_with_retry(_get)
@@ -3663,30 +4008,315 @@ class GoogleSheetsManager:
 
             for row_idx, row in enumerate(records[1:], start=2):
                 if row and row[0].strip().upper() == qid:
-                    return {
-                        "row_idx": row_idx,
-                        "queue_id": row[0].strip(),
-                        "timestamp": row[1].strip() if len(row) > 1 else "",
-                        "tanggal": row[2].strip() if len(row) > 2 else "",
-                        "chat_id": row[3].strip() if len(row) > 3 else "",
-                        "pengirim": row[4].strip() if len(row) > 4 else "",
-                        "file_id": row[5].strip() if len(row) > 5 else "",
-                        "mime_type": row[6].strip() if len(row) > 6 else "",
-                        "file_name": row[7].strip() if len(row) > 7 else "",
-                        "no_resi": row[8].strip() if len(row) > 8 else "",
-                        "layanan": (row[9].strip().upper() if len(row) > 9 else "REGULER") or "REGULER",
-                        "kurir": row[10].strip() if len(row) > 10 else "",
-                        "items_summary": row[11].strip() if len(row) > 11 else "",
-                        "jml_halaman": int(row[12]) if len(row) > 12 and row[12].isdigit() else 1,
-                        "halaman_label": int(row[13]) if len(row) > 13 and row[13].isdigit() else 1,
-                        "status_cetak": (row[14].strip().upper() if len(row) > 14 else "BELUM") or "BELUM",
-                        "orig_msg_id": int(row[15]) if len(row) > 15 and row[15].strip().isdigit() else None,
-                        "bot_msg_id": int(row[16]) if len(row) > 16 and row[16].strip().isdigit() else None,
-                        "printed_by": row[17].strip() if len(row) > 17 else ""
-                    }
+                    return self._row_to_queue_item(row_idx, row)
             return None
 
         return self._execute_with_retry(_get_one)
+
+    def search_resi_records(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """Mencari resi lama berdasarkan No. Resi, nama file/pembeli, produk, atau Queue_ID."""
+        q = (query or "").strip().lower()
+        if not q:
+            return []
+
+        def _search():
+            results: List[Dict[str, Any]] = []
+            seen_resi = set()
+
+            try:
+                ws_q = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                q_rows = ws_q.get_all_values()
+                for row_idx in range(len(q_rows) - 1, 0, -1):
+                    row = q_rows[row_idx]
+                    if len(row) < 6:
+                        continue
+                    item = self._row_to_queue_item(row_idx + 1, row)
+                    hay = " ".join([
+                        item["queue_id"], item["no_resi"], item["file_name"],
+                        item["items_summary"], item["pengirim"], item["kurir"]
+                    ]).lower()
+                    if q in hay:
+                        results.append(item)
+                        if item["no_resi"]:
+                            seen_resi.add(item["no_resi"].upper())
+                        if len(results) >= limit:
+                            return results
+            except gspread.exceptions.WorksheetNotFound:
+                pass
+
+            if len(results) < limit:
+                try:
+                    ws_m = self.get_worksheet(self.TAB_MUTASI)
+                    m_rows = ws_m.get_all_values()
+                    for idx in range(len(m_rows) - 1, 0, -1):
+                        row = m_rows[idx]
+                        if len(row) < 9:
+                            continue
+                        if row[2].strip().upper() != "KELUAR":
+                            continue
+                        ket = row[8].strip()
+                        hay = " ".join([row[3], row[4], row[7], ket]).lower()
+                        if q in hay:
+                            m_resi = re.search(r'Resi:\s*\[([^\]]+)\]', ket, re.IGNORECASE)
+                            no_resi = m_resi.group(1).strip() if m_resi else ""
+                            if no_resi and no_resi.upper() in seen_resi:
+                                continue
+                            if no_resi:
+                                seen_resi.add(no_resi.upper())
+                            results.append({
+                                "queue_id": "",
+                                "timestamp": row[0].strip(),
+                                "tanggal": row[1].strip(),
+                                "pengirim": row[7].strip(),
+                                "file_name": "",
+                                "no_resi": no_resi or "-",
+                                "layanan": parse_shipping_service_from_keterangan(ket),
+                                "kurir": normalize_courier_label("", no_resi=no_resi, ket=ket),
+                                "items_summary": f"{row[5]}x {row[4]}",
+                                "status_cetak": "RIWAYAT_MUTASI",
+                                "batas_kirim": ""
+                            })
+                            if len(results) >= limit:
+                                break
+                except gspread.exceptions.WorksheetNotFound:
+                    pass
+
+            return results
+
+        return self._execute_with_retry(_search)
+
+    def get_deadline_and_unprinted_summary(self, compact: bool = False) -> str:
+        """Memeriksa resi belum dicetak dan yang mendekati/melewati Batas Kirim."""
+        def _check():
+            now_wita = datetime.now(timezone(timedelta(hours=8)))
+            today_str = now_wita.strftime("%Y-%m-%d")
+            tomorrow_str = (now_wita + timedelta(days=1)).strftime("%Y-%m-%d")
+
+            try:
+                ws_q = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                rows = ws_q.get_all_values()
+            except gspread.exceptions.WorksheetNotFound:
+                return "" if compact else "✅ Belum ada antrian resi tercatat."
+
+            overdue: List[Dict[str, Any]] = []
+            due_today: List[Dict[str, Any]] = []
+            due_tomorrow: List[Dict[str, Any]] = []
+            unprinted_other: List[Dict[str, Any]] = []
+
+            for row_idx, row in enumerate(rows[1:], start=2):
+                if len(row) < 6:
+                    continue
+                item = self._row_to_queue_item(row_idx, row)
+                if item["status_cetak"] == "TERCETAK":
+                    continue
+                bk = item.get("batas_kirim", "").strip()
+                if bk and re.match(r"^\d{4}-\d{2}-\d{2}$", bk):
+                    if bk < today_str:
+                        overdue.append(item)
+                    elif bk == today_str:
+                        due_today.append(item)
+                    elif bk == tomorrow_str:
+                        due_tomorrow.append(item)
+                    else:
+                        unprinted_other.append(item)
+                else:
+                    if item.get("layanan") in ("INSTANT", "SAMEDAY"):
+                        due_today.append(item)
+                    else:
+                        unprinted_other.append(item)
+
+            total_unprinted = len(overdue) + len(due_today) + len(due_tomorrow) + len(unprinted_other)
+            if total_unprinted == 0:
+                return "" if compact else "✅ <b>TIDAK ADA RESI TERTUNDA!</b>\nSeluruh resi yang masuk sudah berstatus <b>TERCETAK</b>."
+
+            if compact:
+                parts = []
+                if overdue:
+                    parts.append(f"🚨 <b>{len(overdue)} resi LEWAT Batas Kirim</b>")
+                if due_today:
+                    parts.append(f"⏰ <b>{len(due_today)} resi deadline HARI INI / Instant-Sameday</b>")
+                if due_tomorrow:
+                    parts.append(f"📅 {len(due_tomorrow)} resi batas kirim besok")
+                if unprinted_other:
+                    parts.append(f"🖨️ {len(unprinted_other)} resi belum dicetak lainnya")
+                return "⏰ <b>PERINGATAN BATAS KIRIM &amp; CETAK RESI:</b>\n• " + "\n• ".join(parts) + "\n<i>Ketik <code>/deadline</code> atau <code>/gabung_resi</code> untuk cetak segera.</i>"
+
+            lines = [
+                "⏰ <b>PERINGATAN BATAS KIRIM &amp; RESI BELUM DICETAK</b>",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                f"📌 Total belum dicetak: <b>{total_unprinted} resi</b>\n"
+            ]
+            for label, bucket in [
+                ("🚨 LEWAT BATAS KIRIM:", overdue),
+                ("⏰ BATAS KIRIM HARI INI / INSTANT-SAMEDAY:", due_today),
+                ("📅 BATAS KIRIM BESOK:", due_tomorrow),
+                ("🖨️ BELUM DICETAK LAINNYA:", unprinted_other),
+            ]:
+                if not bucket:
+                    continue
+                lines.append(f"<b>{label} ({len(bucket)})</b>")
+                for it in bucket[:8]:
+                    bk_info = f" | Batas: {it['batas_kirim']}" if it.get("batas_kirim") else ""
+                    lines.append(f"• <code>{it['no_resi'] or it['queue_id']}</code> [{it['layanan']}] — {it['items_summary']}{bk_info}")
+                if len(bucket) > 8:
+                    lines.append(f"  <i>...dan {len(bucket) - 8} resi lainnya</i>")
+                lines.append("")
+
+            lines.append("💡 <i>Klik tombol di bawah untuk langsung gabung &amp; cetak seluruh resi yang belum tercetak.</i>")
+            return "\n".join(lines).strip()
+
+        return self._execute_with_retry(_check)
+
+    def check_already_returned(self, no_resi: str) -> Optional[Dict[str, str]]:
+        """Mengecek apakah resi sudah pernah diproses retur agar tidak double-retur."""
+        clean = (no_resi or "").strip().lower()
+        if not clean or len(clean) < 5:
+            return None
+
+        def _check():
+            try:
+                ws = self.get_worksheet(self.TAB_MUTASI)
+                rows = ws.get_all_values()
+            except gspread.exceptions.WorksheetNotFound:
+                return None
+            for row in rows[1:]:
+                if len(row) >= 9:
+                    tipe = row[2].strip().upper()
+                    if tipe in ("RETUR_LAYAK", "RETUR_RUSAK") and clean in row[8].lower():
+                        return {
+                            "timestamp": row[0].strip(),
+                            "tipe": tipe,
+                            "pengirim": row[7].strip() or "Staf"
+                        }
+            return None
+
+        return self._execute_with_retry(_check)
+
+    def lookup_resi_items_for_return(self, no_resi: str) -> List[Dict[str, Any]]:
+        """Mengambil daftar SKU & Qty asli yang pernah keluar untuk nomor resi tertentu."""
+        clean = (no_resi or "").strip().lower()
+        if not clean:
+            return []
+
+        def _lookup():
+            items: List[Dict[str, Any]] = []
+            try:
+                ws_m = self.get_worksheet(self.TAB_MUTASI)
+                for row in ws_m.get_all_values()[1:]:
+                    if len(row) >= 9 and row[2].strip().upper() == "KELUAR":
+                        if clean in row[8].lower():
+                            try:
+                                q = int(row[5])
+                            except ValueError:
+                                q = 1
+                            items.append({
+                                "kode_sku": row[3].strip().upper(),
+                                "nama_standar": row[4].strip(),
+                                "qty": max(1, q)
+                            })
+            except gspread.exceptions.WorksheetNotFound:
+                pass
+            if items:
+                return items
+
+            # Fallback parsing Ringkasan_Barang di Antrian_Cetak jika ada
+            try:
+                ws_q = self.get_worksheet(self.TAB_ANTRIAN_CETAK)
+                for row in ws_q.get_all_values()[1:]:
+                    if len(row) >= 12 and row[8].strip().lower() == clean:
+                        summary = row[11].strip()
+                        for part in summary.split(","):
+                            m = re.match(r"\s*(\d+)\s*x\s+(.+)", part.strip(), flags=re.IGNORECASE)
+                            if m:
+                                q_val = int(m.group(1))
+                                nama_part = m.group(2).strip()
+                                sku_resolved = self.resolve_sku_input(nama_part)
+                                if sku_resolved:
+                                    items.append({
+                                        "kode_sku": sku_resolved,
+                                        "nama_standar": self.get_nama_standar_by_sku(sku_resolved),
+                                        "qty": q_val
+                                    })
+                        if items:
+                            break
+            except gspread.exceptions.WorksheetNotFound:
+                pass
+            return items
+
+        return self._execute_with_retry(_lookup)
+
+    def process_resi_return(
+        self,
+        no_resi: str,
+        items: List[Dict[str, Any]],
+        kondisi: str = "LAYAK",
+        alasan: str = "",
+        pengirim: str = "Staf",
+        warehouse: str = "PUSAT"
+    ) -> Tuple[bool, str, List[Dict[str, Any]]]:
+        """
+        Memproses retur/pembatalan paket ke Riwayat_Mutasi ('RETUR_LAYAK' atau 'RETUR_RUSAK').
+        Hanya kondisi 'LAYAK' yang menambah kembali stok siap jual; 'RUSAK' hanya mencatat log audit.
+        """
+        cond = "RUSAK" if (kondisi or "").strip().upper() in ("RUSAK", "CACAT", "BAD", "DAMAGED") else "LAYAK"
+        wh = normalize_warehouse_name(warehouse)
+        clean_resi = (no_resi or "").strip()
+
+        if clean_resi:
+            dup_ret = self.check_already_returned(clean_resi)
+            if dup_ret:
+                return False, f"Resi <code>{clean_resi}</code> sudah pernah diretur pada {dup_ret['timestamp']} ({dup_ret['tipe']}).", []
+
+        processed: List[Dict[str, Any]] = []
+        for it in items:
+            sku = (it.get("kode_sku") or "").strip().upper()
+            if not sku or sku == "UNKNOWN":
+                continue
+            qty = max(1, int(it.get("qty") or 1))
+            nama_resmi = self.get_nama_standar_by_sku(sku)
+            wh_tag = f" [Gudang: {wh}]" if wh != "PUSAT" else ""
+            resi_tag = f"Resi: [{clean_resi}]" if clean_resi else "Retur Manual"
+            alasan_tag = f" | {alasan.strip()}" if alasan.strip() else ""
+
+            if cond == "LAYAK":
+                old_q, new_q, _, _ = self.update_or_create_stok(sku, qty, action="MASUK", warehouse=wh)
+                self.record_mutasi(
+                    tipe="RETUR_LAYAK",
+                    kode_sku=sku,
+                    nama_barang=nama_resmi,
+                    qty=qty,
+                    sisa_stok=new_q,
+                    pengirim=pengirim,
+                    keterangan=f"[RETUR LAYAK JUAL]{wh_tag} {resi_tag}{alasan_tag}"
+                )
+            else:
+                if wh == "PUSAT":
+                    new_q = self.get_stok_by_sku(sku)
+                else:
+                    new_q = self.get_warehouse_stock_map().get(wh, {}).get(sku, 0)
+                old_q = new_q
+                self.record_mutasi(
+                    tipe="RETUR_RUSAK",
+                    kode_sku=sku,
+                    nama_barang=nama_resmi,
+                    qty=qty,
+                    sisa_stok=new_q,
+                    pengirim=pengirim,
+                    keterangan=f"[RETUR RUSAK/CACAT - Tidak Masuk Stok Jual]{wh_tag} {resi_tag}{alasan_tag}"
+                )
+
+            processed.append({
+                "sku": sku,
+                "nama": nama_resmi,
+                "qty": qty,
+                "old_qty": old_q,
+                "new_qty": new_q,
+                "kondisi": cond
+            })
+
+        if not processed:
+            return False, "Tidak ada SKU valid yang dapat diproses untuk retur ini.", []
+        return True, "ok", processed
 
     def mark_print_queue_printed(
         self,
@@ -3754,6 +4384,48 @@ def broadcast_restok_to_groups(kode_sku: str, nama_barang: str, qty_masuk: int, 
             logger.warning(f"Gagal broadcast restok ke grup {gid}: {e}")
 
 
+def notify_low_stock_alert(
+    kode_sku: str,
+    nama_barang: str,
+    prev_qty: int,
+    new_qty: int,
+    min_stok: int,
+    warehouse: str = "PUSAT"
+):
+    """Mengirim peringatan instan ke Admin saat sisa stok menembus di bawah ambang Min_Stok."""
+    if new_qty >= min_stok:
+        return
+    # Kirim alert segera saat baru melewati ambang batas atau saat stok habis (= 0)
+    if prev_qty < min_stok and new_qty > 0:
+        return
+
+    try:
+        auth_data = load_authorized_admins()
+        admin_ids = set(auth_data.get("superadmin_ids", [])) | set(auth_data.get("whitelist_ids", []))
+    except Exception:
+        admin_ids = set(SUPERADMIN_TELEGRAM_IDS + ADMIN_TELEGRAM_IDS)
+
+    if not admin_ids:
+        return
+
+    status_tag = "🚨 STOK HABIS (0 pcs)" if new_qty == 0 else f"⚠️ STOK DI BAWAH AMBANG MINIMUM (< {min_stok} pcs)"
+    wh_line = f"🏢 <b>Gudang:</b> {warehouse}\n" if warehouse and warehouse != "PUSAT" else ""
+    alert_msg = (
+        f"{status_tag}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷️ <b>SKU:</b> <code>[{kode_sku}]</code>\n"
+        f"📦 <b>Barang:</b> {nama_barang}\n"
+        f"{wh_line}"
+        f"📊 <b>Sisa Stok:</b> <b>{new_qty} pcs</b> (Min. Stok: <b>{min_stok} pcs</b>)\n\n"
+        f"💡 <i>Segera lakukan restok melalui <code>/restok {kode_sku} [Qty]</code>.</i>"
+    )
+    for aid in admin_ids:
+        try:
+            telegram_client.send_message(int(aid), alert_msg, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"Gagal kirim alert min stok ke admin {aid}: {e}")
+
+
 # =============================================================================
 # 5. HELPER: GEMINI AI NORMALIZER (Multi-Item & Konversi Kemasan)
 # =============================================================================
@@ -3799,6 +4471,7 @@ class GeminiNormalizer:
             "1. Ekstrak 'no_resi' dari teks/dokumen/nama file resi jika ada (misal nomor resi Anteraja, SPX, J&T, SiCepat, JNE, dsb). Jika tidak ada resi, isi string kosong \"\".\n"
             "2. Ekstrak 'kurir' (nama ekspedisi/kurir, contoh: 'SPX', 'J&T', 'SiCepat', 'JNE', 'GoSend', 'GrabExpress', 'Anteraja', 'Paxel', 'Lion Parcel', dsb). Jika tidak terdeteksi, isi \"\".\n"
             "3. Ekstrak 'layanan_pengiriman': klasifikasikan jenis layanan pengiriman ke salah satu nilai persis ini: 'INSTANT', 'SAMEDAY', 'NEXT DAY', 'KARGO', 'HEMAT', 'REGULER'. Jika tidak tertera atau standar, isi 'REGULER'.\n"
+            "3b. Ekstrak 'batas_kirim': jika tercantum tanggal batas kirim / Ship By / Pick Up Sebelum (misal 'Batas Kirim: 30-11-2026'), tulis ke format YYYY-MM-DD (contoh: '2026-11-30'), jika tidak ada isi \"\".\n"
             "4. PENTING - BACA NAMA FILE & SELURUH HALAMAN PDF: Resi PDF sering memiliki 1-3 halaman di mana barcode di halaman 1 dan nama barang baru muncul di halaman 2 atau 3, ATAU nama barang tidak tercetak di dalam label namun tertulis pada 'Nama File'. WAJIB periksa seluruh halaman PDF maupun 'Nama File' untuk mengekstrak nama barang, kuantitas (qty), dan layanan pengiriman!\n"
             "4b. PENTING - PRIORITAS KOLOM SKU, VARIASI & NAMA FILE PADA LISTING COMBO: Jika judul 'Nama Produk' marketplace berupa paket/combo yang menyebut beberapa produk sekaligus (contoh: 'Paket Breast & Body Perfect Combo - Extrass Pembesar Bokong & Breast G Serum...'), JANGAN langsung mengambil nama produk pertama atau lain dari judul iklan tersebut sebelum mengecek kolom 'SKU', kolom 'Variasi', dan 'Nama File'!\n"
             "    - Jika kolom SKU='EXTRASS' atau Variasi='Pembesar Bokong' atau Nama File menyebut 'Extrass' -> item yang keluar HANYA SKU EXTRASS!\n"
@@ -3813,6 +4486,7 @@ class GeminiNormalizer:
             "  \"no_resi\": \"11004683469987\",\n"
             "  \"kurir\": \"SPX\",\n"
             "  \"layanan_pengiriman\": \"REGULER\",\n"
+            "  \"batas_kirim\": \"2026-11-30\",\n"
             "  \"halaman_label\": 1,\n"
             "  \"halaman_produk\": 2,\n"
             "  \"items\": [\n"
@@ -4009,6 +4683,10 @@ def get_admin_dashboard_markup(is_superadmin_user: bool = False) -> dict:
             {"text": "📦 Rekap Kirim & Packing", "callback_data": "btn_rekap_kirim"}
         ],
         [
+            {"text": "🏢 Stok Multi-Gudang", "callback_data": "btn_gudang"},
+            {"text": "⏰ Cek Batas Kirim", "callback_data": "btn_deadline"}
+        ],
+        [
             {"text": "🏆 Leaderboard Seller", "callback_data": "btn_leaderboard"},
             {"text": "📊 Unduh Laporan Excel", "callback_data": "btn_export"}
         ]
@@ -4179,10 +4857,11 @@ def get_stok_page_content(page: int = 1) -> Tuple[str, dict]:
         sku = it["sku"]
         nama = it["nama"]
         qty = it["qty"]
+        min_s = it.get("min_stok", sheets_manager.DEFAULT_MIN_STOK)
         if qty == 0:
             badge = "🔴 <b>HABIS (0 pcs)</b>"
-        elif qty < 10:
-            badge = f"🟡 <b>KRITIS ({qty} pcs)</b>"
+        elif qty < min_s:
+            badge = f"🟡 <b>KRITIS ({qty} pcs &lt; Min {min_s})</b>"
         else:
             badge = f"🟢 <b>AMAN ({qty} pcs)</b>"
         lines.append(f"• <b>[{sku}]</b> {nama}\n  └ Status: {badge}")
@@ -4437,7 +5116,11 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     user_name = (from_user.get("first_name", "") + " " + from_user.get("last_name", "")).strip() or "Admin"
 
     chat_type = chat.get("type", "")
-    is_print_cb = data.startswith(("btn_print_menu", "btn_rekap_kirim", "cb_p150_", "cb_merge_", "cb_print_", "cb_tgl_print_"))
+    is_print_cb = data.startswith((
+        "btn_print_menu", "btn_rekap_kirim", "btn_gudang", "btn_deadline",
+        "cb_p150_", "cb_merge_", "cb_print_", "cb_tgl_print_",
+        "cb_ret_ok_", "cb_ret_bad_", "cb_ret_ok|", "cb_ret_bad|"
+    ))
 
     # Verifikasi Otorisasi: Tombol admin hanya bisa diklik oleh user yang terotorisasi,
     # kecuali tombol cetak/gabung resi di grup operasional yang boleh diakses staf/seller.
@@ -4459,6 +5142,12 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
             "cb_print_mark_done": "⏳ Memperbarui status cetak...",
             "btn_print_menu": "⏳ Memuat antrian cetak...",
             "btn_rekap_kirim": "⏳ Menghitung rekap pengiriman & ekspedisi...",
+            "btn_gudang": "⏳ Memuat stok multi-gudang...",
+            "btn_deadline": "⏳ Memeriksa batas kirim & resi belum cetak...",
+            "cb_ret_ok_": "⏳ Memproses retur layak jual (+Stok)...",
+            "cb_ret_bad_": "⏳ Mencatat retur rusak/cacat...",
+            "cb_ret_ok|": "⏳ Memproses retur layak jual (+Stok)...",
+            "cb_ret_bad|": "⏳ Mencatat retur rusak/cacat...",
             "btn_leaderboard": "⏳ Memuat leaderboard...",
             "btn_seller_detail": "⏳ Memuat rincian seller...",
             "btn_stok_p": "⏳ Memuat katalog stok...",
@@ -4825,6 +5514,69 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
         telegram_client.edit_message_text(chat_id, message_id, recap_text, reply_markup={"inline_keyboard": recap_btns})
         return True, "cb_rekap_kirim_sent"
 
+    elif data == "btn_gudang":
+        wh_text = sheets_manager.get_multi_warehouse_overview()
+        wh_btns = [[{"text": "🔄 Refresh Stok Gudang", "callback_data": "btn_gudang"}]]
+        if chat_type == "private":
+            wh_btns.append([{"text": "🔙 Kembali ke Menu Utama", "callback_data": "btn_menu_utama"}])
+        telegram_client.edit_message_text(chat_id, message_id, wh_text, reply_markup={"inline_keyboard": wh_btns})
+        return True, "cb_gudang_sent"
+
+    elif data == "btn_deadline":
+        dl_text = sheets_manager.get_deadline_and_unprinted_summary(compact=False)
+        dl_btns = [
+            [
+                {"text": "⚡ Gabung & Cetak Belum Tercetak", "callback_data": "cb_merge_unprinted_compact"},
+                {"text": "🔄 Refresh", "callback_data": "btn_deadline"}
+            ]
+        ]
+        if chat_type == "private":
+            dl_btns.append([{"text": "🔙 Kembali ke Menu Utama", "callback_data": "btn_menu_utama"}])
+        telegram_client.edit_message_text(chat_id, message_id, dl_text, reply_markup={"inline_keyboard": dl_btns})
+        return True, "cb_deadline_sent"
+
+    elif data.startswith(("cb_ret_ok_", "cb_ret_bad_", "cb_ret_ok|", "cb_ret_bad|")):
+        is_ok = data.startswith(("cb_ret_ok_", "cb_ret_ok|"))
+        kondisi = "LAYAK" if is_ok else "RUSAK"
+        items_to_ret: List[Dict[str, Any]] = []
+        if "|" in data:
+            parts = data.split("|", 2)
+            no_resi_ret = parts[1].strip() if len(parts) > 1 else ""
+            raw_items_str = parts[2].strip() if len(parts) > 2 else ""
+            for tok in raw_items_str.split(","):
+                if ":" in tok:
+                    s_code, q_str = tok.split(":", 1)
+                    if s_code.strip() and q_str.strip().isdigit():
+                        items_to_ret.append({"kode_sku": s_code.strip().upper(), "qty": int(q_str.strip())})
+        else:
+            no_resi_ret = data.replace("cb_ret_ok_", "").replace("cb_ret_bad_", "").strip()
+            items_to_ret = sheets_manager.lookup_resi_items_for_return(no_resi_ret)
+
+        if not items_to_ret:
+            telegram_client.edit_message_text(
+                chat_id,
+                message_id,
+                f"⚠️ Rincian barang untuk resi <code>{no_resi_ret or '-'}</code> tidak ditemukan di riwayat. "
+                f"Silakan ketik manual:\n<code>/retur {'layak' if is_ok else 'rusak'} {no_resi_ret or 'NORESI'} [SKU] [Qty]</code>"
+            )
+            return False, "retur_items_not_found"
+
+        wh_name = get_group_warehouse(chat_id) if chat_type in ["group", "supergroup"] else "PUSAT"
+        ok_ret, msg_ret, proc_ret = sheets_manager.process_resi_return(
+            no_resi=no_resi_ret,
+            items=items_to_ret,
+            kondisi=kondisi,
+            pengirim=user_name,
+            warehouse=wh_name
+        )
+        if not ok_ret:
+            telegram_client.edit_message_text(chat_id, message_id, f"⚠️ {msg_ret}")
+            return False, "retur_failed"
+
+        ret_msg = format_return_confirmation_message(no_resi_ret, proc_ret, kondisi, user_name, warehouse=wh_name)
+        telegram_client.edit_message_text(chat_id, message_id, ret_msg)
+        return True, "cb_retur_processed"
+
     # 11. Unduh File Excel Langsung ke Chat
     elif data == "btn_export":
         loading_id = telegram_client.send_message_returning_id(
@@ -4987,6 +5739,213 @@ def handle_incoming_callback_query(callback_query: dict) -> Tuple[bool, str]:
     return False, "unknown_callback"
 
 
+def format_return_confirmation_message(
+    no_resi: str,
+    processed_items: List[Dict[str, Any]],
+    kondisi: str,
+    actor_name: str,
+    warehouse: str = "PUSAT"
+) -> str:
+    """Memformat pesan konfirmasi hasil pencatatan paket retur / batal."""
+    is_ok = (kondisi or "").upper() == "LAYAK"
+    title = "✅ <b>RETUR LAYAK JUAL (STOK KEMBALI MASUK)</b>" if is_ok else "⚠️ <b>RETUR BARANG RUSAK / CACAT (LOG AUDIT)</b>"
+    status_note = (
+        "Stok telah ditambahkan kembali ke stok siap jual &amp; dicatat terpisah sebagai <code>RETUR_LAYAK</code>."
+        if is_ok
+        else "Stok siap jual <b>TIDAK</b> ditambah agar tidak tercampur barang rusak; tercatat sebagai <code>RETUR_RUSAK</code>."
+    )
+    lines = [title, "━━━━━━━━━━━━━━━━━━━━━━"]
+    if no_resi:
+        lines.append(f"📋 <b>No. Resi:</b> <code>{no_resi}</code>")
+    if warehouse and warehouse != "PUSAT":
+        lines.append(f"🏢 <b>Gudang:</b> {warehouse}")
+    lines.append(f"👤 <b>Diproses oleh:</b> {actor_name}\n")
+
+    for idx, p in enumerate(processed_items, 1):
+        delta_str = f"+{p['qty']} pcs" if is_ok else f"{p['qty']} pcs (Rusak)"
+        lines.append(
+            f"{idx}. <b>[{p['sku']}]</b> {p['nama']}\n"
+            f"   ↩️ {delta_str} | Stok Jual Sekarang: <b>{p['new_qty']} pcs</b>"
+        )
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"<i>{status_note}</i>")
+    return "\n".join(lines)
+
+
+def handle_retur_request(
+    chat_id: int,
+    chat_type: str,
+    message_id: Optional[int],
+    user_name: str,
+    pesan_seller: str,
+    media_bytes: Optional[bytes],
+    media_mime_type: Optional[str],
+    media_meta: Dict[str, Any],
+    loading_msg_id: Optional[int] = None,
+    raw_caption: str = ""
+) -> Tuple[bool, str, dict]:
+    """Menangani perintah /retur & /batal (teks no resi maupun PDF/foto resi retur)."""
+    if not loading_msg_id:
+        loading_msg_id = telegram_client.send_message_returning_id(
+            chat_id,
+            "⏳ <i>Memeriksa data resi retur / pembatalan...</i>",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
+
+    cmd_source = (raw_caption or "").strip() or (pesan_seller or "")
+    first_line = cmd_source.splitlines()[0].strip() if cmd_source else ""
+    rest_cmd = re.sub(r"^(?:/retur|/batal|retur)\b", "", first_line, flags=re.IGNORECASE).strip()
+
+    kondisi_explicit = ""
+    if re.match(r"^(layak(?:\s+jual)?|ok|baik|bagus|normal)\b", rest_cmd, flags=re.IGNORECASE):
+        kondisi_explicit = "LAYAK"
+        rest_cmd = re.sub(r"^(layak(?:\s+jual)?|ok|baik|bagus|normal)\b", "", rest_cmd, flags=re.IGNORECASE).strip()
+    elif re.match(r"^(rusak|cacat|bad|damaged|pecah)\b", rest_cmd, flags=re.IGNORECASE):
+        kondisi_explicit = "RUSAK"
+        rest_cmd = re.sub(r"^(rusak|cacat|bad|damaged|pecah)\b", "", rest_cmd, flags=re.IGNORECASE).strip()
+
+    if not rest_cmd and not media_bytes:
+        guide = (
+            "↩️ <b>CARA INPUT RESI RETUR / BATAL:</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "1️⃣ <b>Kirim PDF / Foto Resi Retur</b> dengan caption <code>/retur</code> (atau <code>/retur layak</code> / <code>/retur rusak</code>)\n"
+            "2️⃣ <b>Ketik Nomor Resi:</b>\n"
+            "   • <code>/retur SPXID06352295242B</code> (bot akan menanyakan kondisi Layak/Rusak)\n"
+            "   • <code>/retur layak SPXID06352295242B</code> (langsung kembalikan stok)\n"
+            "   • <code>/retur rusak SPXID06352295242B</code> (catat barang rusak tanpa tambah stok jual)"
+        )
+        telegram_client.send_or_edit_message(
+            chat_id, guide, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
+        return True, "retur_guide_sent", {}
+
+    no_resi = extract_no_resi_from_text(pesan_seller)
+    if not no_resi and rest_cmd:
+        first_tok = rest_cmd.split()[0].strip()
+        if len(first_tok) >= 6 and any(c.isdigit() for c in first_tok):
+            no_resi = first_tok.upper()
+
+    if no_resi:
+        dup_ret = sheets_manager.check_already_returned(no_resi)
+        if dup_ret:
+            telegram_client.send_or_edit_message(
+                chat_id,
+                f"⚠️ Resi <code>{no_resi}</code> sudah pernah diproses retur pada {dup_ret['timestamp']} "
+                f"(<code>{dup_ret['tipe']}</code> oleh {dup_ret['pengirim']}). Stok tidak digandakan.",
+                reply_to_message_id=message_id,
+                loading_msg_id=loading_msg_id,
+                parse_mode="HTML"
+            )
+            return False, "duplicate_retur_prevented", {"no_resi": no_resi}
+
+    items: List[Dict[str, Any]] = sheets_manager.lookup_resi_items_for_return(no_resi) if no_resi else []
+    in_sheet_history = bool(items)
+
+    # Coba baca manual "[SKU] [Qty]" bila ditulis di perintah, atau via AI jika ada PDF/foto
+    if not items and rest_cmd:
+        cmd_wo_resi = re.sub(re.escape(no_resi), "", rest_cmd, flags=re.IGNORECASE).strip() if no_resi else rest_cmd
+        if cmd_wo_resi:
+            qty_manual = extract_qty_from_text(cmd_wo_resi)
+            clean_prod_part = re.sub(r"\b\d+\s*(?:pcs|pc|buah|btl|botol|pack|box|dus|lusin)?\b", "", cmd_wo_resi, flags=re.IGNORECASE).strip()
+            sku_manual = sheets_manager.resolve_sku_input(clean_prod_part) if clean_prod_part else None
+            if sku_manual:
+                items = [{"kode_sku": sku_manual, "nama_standar": sheets_manager.get_nama_standar_by_sku(sku_manual), "qty": qty_manual}]
+
+    if not items and (media_bytes or pesan_seller):
+        master_ref = sheets_manager.get_master_barang_reference()
+        ai_res = gemini_normalizer.normalize(pesan_seller, master_ref, media_bytes=media_bytes, media_mime_type=media_mime_type)
+        if ai_res:
+            no_resi = no_resi or (ai_res.get("no_resi") or "").strip()
+            fname_clean = media_meta.get("file_name_clean", "")
+            for it in ai_res.get("items", []):
+                k_sku = (it.get("kode_sku") or "").strip().upper()
+                if not k_sku or k_sku == "UNKNOWN":
+                    continue
+                if len(ai_res.get("items", [])) == 1:
+                    k_sku = resolve_combo_sku_from_context(
+                        k_sku, it.get("nama_asli_seller", ""), fname_clean,
+                        media_meta.get("cleaned_pdf_text", "") or pesan_seller,
+                        sheets_manager._get_master_map(), sheets_manager.search_kamus_alias
+                    )
+                items.append({
+                    "kode_sku": k_sku,
+                    "nama_standar": sheets_manager.get_nama_standar_by_sku(k_sku),
+                    "qty": max(1, int(it.get("qty") or 1))
+                })
+
+    if not items:
+        telegram_client.send_or_edit_message(
+            chat_id,
+            f"⚠️ Tidak ditemukan rincian produk untuk retur <code>{no_resi or rest_cmd}</code>.\n"
+            f"Gunakan format: <code>/retur layak {no_resi or 'NORESI'} [SKU/Produk] [Qty]</code>",
+            reply_to_message_id=message_id,
+            loading_msg_id=loading_msg_id,
+            parse_mode="HTML"
+        )
+        return False, "retur_items_not_found", {}
+
+    wh_name = get_group_warehouse(chat_id) if chat_type in ["group", "supergroup"] else "PUSAT"
+
+    if kondisi_explicit:
+        ok_ret, msg_ret, proc_ret = sheets_manager.process_resi_return(
+            no_resi=no_resi,
+            items=items,
+            kondisi=kondisi_explicit,
+            pengirim=user_name,
+            warehouse=wh_name
+        )
+        if not ok_ret:
+            telegram_client.send_or_edit_message(
+                chat_id, f"⚠️ {msg_ret}", reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+            )
+            return False, "retur_failed", {}
+        ret_msg = format_return_confirmation_message(no_resi, proc_ret, kondisi_explicit, user_name, warehouse=wh_name)
+        telegram_client.send_or_edit_message(
+            chat_id, ret_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
+        return True, "retur_processed", {"no_resi": no_resi, "kondisi": kondisi_explicit, "items": proc_ret}
+
+    # Jika belum memilih Layak / Rusak, tampilkan tombol konfirmasi stateless
+    item_lines = "\n".join(f"• <b>[{it['kode_sku']}]</b> {it.get('nama_standar') or it['kode_sku']}: <b>{it['qty']} pcs</b>" for it in items)
+    compact_items = ",".join(f"{it['kode_sku']}:{it['qty']}" for it in items)
+    if in_sheet_history and no_resi and len(f"cb_ret_bad_{no_resi}".encode("utf-8")) <= 64:
+        cb_ok = f"cb_ret_ok_{no_resi}"
+        cb_bad = f"cb_ret_bad_{no_resi}"
+    else:
+        cb_ok = f"cb_ret_ok|{no_resi}|{compact_items}"
+        cb_bad = f"cb_ret_bad|{no_resi}|{compact_items}"
+
+    if len(cb_ok.encode("utf-8")) > 64 or len(cb_bad.encode("utf-8")) > 64:
+        ask_msg = (
+            f"↩️ <b>KONFIRMASI KONDISI PAKET RETUR</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📋 <b>Resi:</b> <code>{no_resi or '-'}</code>\n{item_lines}\n\n"
+            f"Silakan ketik ulang salah satu:\n"
+            f"• <code>/retur layak {no_resi}</code>\n• <code>/retur rusak {no_resi}</code>"
+        )
+        telegram_client.send_or_edit_message(
+            chat_id, ask_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML"
+        )
+        return True, "retur_condition_prompted_text", {}
+
+    ask_msg = (
+        f"↩️ <b>KONFIRMASI KONDISI PAKET RETUR / BATAL</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📋 <b>No. Resi:</b> <code>{no_resi or '-'}</code>\n"
+        f"📦 <b>Produk Terdeteksi:</b>\n{item_lines}\n\n"
+        f"Pilih kondisi barang saat diterima kembali di gudang:"
+    )
+    ask_markup = {
+        "inline_keyboard": [
+            [{"text": "✅ Layak Jual (+Kembalikan ke Stok)", "callback_data": cb_ok}],
+            [{"text": "❌ Rusak / Cacat (Catat Log Saja)", "callback_data": cb_bad}]
+        ]
+    }
+    telegram_client.send_or_edit_message(
+        chat_id, ask_msg, reply_to_message_id=message_id, loading_msg_id=loading_msg_id, parse_mode="HTML", reply_markup=ask_markup
+    )
+    return True, "retur_condition_prompted", {"no_resi": no_resi}
+
+
 def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     """
     Memproses setiap pesan masuk dari Telegram (Webhook maupun Polling):
@@ -5036,7 +5995,8 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     # PEMISAHAN MODE 1: PROTEKSI PERINTAH ADMIN DI GRUP
     # -------------------------------------------------------------------------
     is_admin_cmd_attempt = clean_text.startswith((
-        "/restok", "restok ", "/tambah_sku", "/tambahsku", "/opname", "opname ",
+        "/restok", "restok ", "/restok_gudang", "/tambah_sku", "/tambahsku", "/opname", "opname ",
+        "/set_min_stok", "/min_stok", "/transfer_stok", "/transfer ",
         "/laporan", "laporan", "/export", "/excel", "kirim excel", "download excel",
         "unduh excel", "laporan excel", "/leaderboard", "/top_seller", "leaderboard", "top seller", "rekap seller",
         "/seller", "seller ", "cek seller", "barang seller"
@@ -5518,8 +6478,8 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         if len(raw_cmd) < 2 or "|" not in raw_cmd[1]:
             msg = (
                 "⚠️ Format salah! Gunakan format:\n"
-                "<code>/tambah_sku [Kode_SKU] | [Nama_Standar] | [Stok_Awal]</code>\n"
-                "Contoh: <code>/tambah_sku MHPD 029 | KOPI SEHAT | 100</code>"
+                "<code>/tambah_sku [Kode_SKU] | [Nama_Standar] | [Stok_Awal] | [Min_Stok Opsional]</code>\n"
+                "Contoh: <code>/tambah_sku MHPD 030 | KOPI SEHAT | 100 | 20</code>"
             )
             telegram_client.send_message(chat_id, msg, reply_to_message_id=message_id, parse_mode="HTML")
             return False, "invalid_format", {}
@@ -5528,8 +6488,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         new_sku = params[0].upper()
         new_nama = params[1]
         stok_awal = int(params[2]) if len(params) >= 3 and params[2].isdigit() else 0
+        min_stok_val = int(params[3]) if len(params) >= 4 and params[3].isdigit() else sheets_manager.DEFAULT_MIN_STOK
 
-        success = sheets_manager.add_master_sku(new_sku, new_nama, stok_awal)
+        success = sheets_manager.add_master_sku(new_sku, new_nama, stok_awal, min_stok=min_stok_val)
         if success:
             res_msg = (
                 f"✅ <b>MASTER SKU BERHASIL DITAMBAHKAN (ADMIN):</b>\n"
@@ -5537,6 +6498,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
                 f"🏷️ <b>Kode SKU:</b> <code>{new_sku}</code>\n"
                 f"📦 <b>Nama Standar:</b> {new_nama}\n"
                 f"📊 <b>Stok Awal:</b> {stok_awal} pcs\n"
+                f"⚠️ <b>Ambang Min. Stok:</b> {min_stok_val} pcs\n"
                 f"<i>Data resmi telah tersimpan di Tab Master_Barang &amp; Stok_Barang.</i>"
             )
         else:
@@ -5544,6 +6506,146 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
 
         telegram_client.send_message(chat_id, res_msg, reply_to_message_id=message_id, parse_mode="HTML")
         return True, "sku_added", {}
+
+    # -------------------------------------------------------------------------
+    # FITUR AMBANG BATAS STOK MINIMUM PER SKU (/set_min_stok)
+    # -------------------------------------------------------------------------
+    if clean_text.startswith(("/set_min_stok", "/min_stok", "/minstok")):
+        raw_min = re.sub(r"^/(?:set_min_stok|min_stok|minstok)\b", "", pesan_seller, flags=re.IGNORECASE).strip()
+        m_min = re.match(r"^(.+?)\s+(\d+)$", raw_min)
+        if not m_min:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Format salah! Gunakan:\n<code>/set_min_stok [Kode_SKU / Nama] [Batas_Minimum]</code>\n"
+                "Contoh: <code>/set_min_stok MHPD 021 30</code>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return False, "invalid_min_stok_format", {}
+
+        sku_cand = sheets_manager.resolve_sku_input(m_min.group(1).strip())
+        min_val = int(m_min.group(2))
+        if not sku_cand or min_val <= 0:
+            telegram_client.send_message(
+                chat_id,
+                f"⚠️ SKU <code>{m_min.group(1).strip()}</code> tidak ditemukan di Master_Barang.",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return False, "min_stok_sku_not_found", {}
+
+        ok_ms, nama_ms, saved_val = sheets_manager.set_min_stok(sku_cand, min_val)
+        if ok_ms:
+            telegram_client.send_message(
+                chat_id,
+                f"✅ <b>AMBANG MINIMUM STOK DIPERBARUI:</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🏷️ <b>SKU:</b> <code>[{sku_cand}]</code>\n"
+                f"📦 <b>Produk:</b> {nama_ms}\n"
+                f"⚠️ <b>Min. Stok Baru:</b> <b>{saved_val} pcs</b>\n\n"
+                f"<i>Bot akan otomatis mengirim peringatan ke Admin setiap kali stok di bawah {saved_val} pcs.</i>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return True, "min_stok_updated", {"sku": sku_cand, "min_stok": saved_val}
+        telegram_client.send_message(chat_id, "⚠️ Gagal menyimpan Min_Stok.", reply_to_message_id=message_id)
+        return False, "min_stok_failed", {}
+
+    # -------------------------------------------------------------------------
+    # FITUR TRANSFER STOK ANTAR GUDANG & RESTOK CABANG (/transfer_stok, /restok_gudang)
+    # -------------------------------------------------------------------------
+    if clean_text.startswith(("/transfer_stok", "/transfer ")):
+        raw_tr = re.sub(r"^/(?:transfer_stok|transfer)\b", "", pesan_seller, flags=re.IGNORECASE).strip()
+        raw_tr = re.sub(r"\s*(?:->|=>|→)\s*", " ", raw_tr)
+        m_tr = re.match(r"^(.+?)\s+(\d+)\s+([A-Za-z0-9_\-]+)\s+(?:ke\s+)?([A-Za-z0-9_\-]+)(?:\s+(.+))?$", raw_tr, flags=re.IGNORECASE)
+        if not m_tr:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Format transfer stok salah! Gunakan:\n"
+                "<code>/transfer_stok [SKU/Nama] [QTY] [DARI_GUDANG] [KE_GUDANG] [Catatan Opsional]</code>\n\n"
+                "Contoh:\n<code>/transfer_stok MHPD 021 15 PUSAT CABANG_JKT Pengiriman stok awal</code>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return False, "invalid_transfer_format", {}
+
+        sku_tr = sheets_manager.resolve_sku_input(m_tr.group(1).strip())
+        qty_tr = int(m_tr.group(2))
+        src_tr = m_tr.group(3).strip()
+        dst_tr = m_tr.group(4).strip()
+        note_tr = (m_tr.group(5) or "").strip()
+        if not sku_tr:
+            telegram_client.send_message(
+                chat_id,
+                f"⚠️ SKU <code>{m_tr.group(1).strip()}</code> tidak dikenali di Master_Barang.",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return False, "transfer_sku_not_found", {}
+
+        ok_tr, err_tr, tr_info = sheets_manager.transfer_stok_between_warehouses(
+            sku_tr, qty_tr, src_tr, dst_tr, alasan=note_tr, admin_name=user_name
+        )
+        if not ok_tr:
+            telegram_client.send_message(chat_id, f"⚠️ {err_tr}", reply_to_message_id=message_id, parse_mode="HTML")
+            return False, "transfer_failed", {}
+
+        tr_msg = (
+            f"🔄 <b>TRANSFER STOK ANTAR GUDANG BERHASIL!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🏷️ <b>SKU:</b> <code>[{tr_info['sku']}]</code> — {tr_info['nama']}\n"
+            f"📦 <b>Jumlah Transfer:</b> <b>{tr_info['qty']} pcs</b>\n"
+            f"📤 <b>Dari Gudang {tr_info['src']}:</b> {tr_info['src_old']} ➡️ <b>{tr_info['src_new']} pcs</b>\n"
+            f"📥 <b>Ke Gudang {tr_info['dst']}:</b> {tr_info['dst_old']} ➡️ <b>{tr_info['dst_new']} pcs</b>\n"
+            f"👤 <b>Admin:</b> {user_name}\n"
+            f"<i>Tercatat sebagai mutasi TRANSFER di Riwayat_Mutasi.</i>"
+        )
+        telegram_client.send_message(chat_id, tr_msg, reply_to_message_id=message_id, parse_mode="HTML")
+        notify_low_stock_alert(
+            tr_info["sku"], tr_info["nama"], tr_info["src_old"], tr_info["src_new"],
+            sheets_manager.get_min_stok(tr_info["sku"]), warehouse=tr_info["src"]
+        )
+        return True, "transfer_stok_success", tr_info
+
+    if clean_text.startswith("/restok_gudang"):
+        raw_rg = re.sub(r"^/restok_gudang\b", "", pesan_seller, flags=re.IGNORECASE).strip()
+        m_rg = re.match(r"^([A-Za-z0-9_\-]+)\s+(.+?)\s+(\d+)$", raw_rg)
+        if not m_rg:
+            telegram_client.send_message(
+                chat_id,
+                "⚠️ Format salah! Gunakan:\n<code>/restok_gudang [NAMA_GUDANG] [SKU/Nama] [QTY]</code>\n"
+                "Contoh: <code>/restok_gudang CABANG_JKT MHPD 021 25</code>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return False, "invalid_restok_gudang_format", {}
+
+        wh_rg = normalize_warehouse_name(m_rg.group(1))
+        sku_rg = sheets_manager.resolve_sku_input(m_rg.group(2).strip())
+        qty_rg = int(m_rg.group(3))
+        if not sku_rg or qty_rg <= 0:
+            telegram_client.send_message(chat_id, "⚠️ SKU atau Qty tidak valid.", reply_to_message_id=message_id)
+            return False, "restok_gudang_invalid", {}
+
+        nama_rg = sheets_manager.get_nama_standar_by_sku(sku_rg)
+        old_rg, new_rg, _, _ = sheets_manager.update_or_create_stok(sku_rg, qty_rg, action="MASUK", warehouse=wh_rg)
+        sheets_manager.record_mutasi(
+            tipe="MASUK",
+            kode_sku=sku_rg,
+            nama_barang=nama_rg,
+            qty=qty_rg,
+            sisa_stok=new_rg,
+            pengirim=user_name,
+            keterangan=f"[Gudang: {wh_rg}] Restok Cabang / Gudang"
+        )
+        telegram_client.send_message(
+            chat_id,
+            f"📥 <b>RESTOK GUDANG {wh_rg} BERHASIL:</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🏷️ <b>SKU:</b> <code>[{sku_rg}]</code> {nama_rg}\n"
+            f"🔺 <b>Masuk:</b> +{qty_rg} pcs ({old_rg} ➡️ <b>{new_rg} pcs</b>)",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
+        return True, "restok_gudang_success", {"warehouse": wh_rg, "sku": sku_rg, "qty": qty_rg}
 
     # -------------------------------------------------------------------------
     # FITUR EKSPOR LAPORAN EXCEL (.xlsx) KE CHAT (Khusus Admin di Chat Pribadi)
@@ -5679,6 +6781,138 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     # -------------------------------------------------------------------------
     # GABUNG & CETAK RESI PDF 100mm x 150mm (Bisa di Grup maupun Chat Pribadi)
     # -------------------------------------------------------------------------
+    if clean_text.startswith(("/set_gudang", "/set_gudang_grup")):
+        if not is_user_authorized(user_id):
+            telegram_client.send_message(
+                chat_id,
+                "⛔ Hanya Admin terotorisasi yang dapat mengatur cabang gudang untuk grup ini.",
+                reply_to_message_id=message_id
+            )
+            return False, "set_gudang_forbidden", {}
+        raw_sg = re.sub(r"^/(?:set_gudang|set_gudang_grup)\b", "", pesan_seller, flags=re.IGNORECASE).strip()
+        if not raw_sg:
+            cur_wh = get_group_warehouse(chat_id)
+            telegram_client.send_message(
+                chat_id,
+                f"🏢 Grup ini saat ini terhubung ke Gudang: <b>{cur_wh}</b>.\n"
+                f"Untuk mengganti, ketik: <code>/set_gudang CABANG_JKT</code> (atau <code>PUSAT</code>).",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return True, "set_gudang_info", {}
+        assigned_wh = set_group_warehouse(chat_id, raw_sg, title=chat_title)
+        telegram_client.send_message(
+            chat_id,
+            f"✅ <b>GUDANG GRUP DIPERBARUI:</b>\nResi dan retur dari chat ini kini tercatat pada gudang: <b>{assigned_wh}</b>.",
+            reply_to_message_id=message_id,
+            parse_mode="HTML"
+        )
+        return True, "set_gudang_updated", {"warehouse": assigned_wh}
+
+    if clean_text.startswith(("/gudang", "/stok_gudang", "/cabang")):
+        wh_filter = re.sub(r"^/(?:gudang|stok_gudang|cabang)\b", "", pesan_seller, flags=re.IGNORECASE).strip() or None
+        wh_loading = telegram_client.send_message_returning_id(
+            chat_id, "⏳ <i>Memuat data stok multi-gudang...</i>", reply_to_message_id=message_id, parse_mode="HTML"
+        )
+        wh_text = sheets_manager.get_multi_warehouse_overview(warehouse_filter=wh_filter)
+        telegram_client.send_or_edit_message(
+            chat_id, wh_text, reply_to_message_id=message_id, loading_msg_id=wh_loading, parse_mode="HTML"
+        )
+        return True, "gudang_overview_sent", {}
+
+    if clean_text in ["/deadline", "/cek_deadline", "/belum_cetak", "cek deadline", "batas kirim"]:
+        dl_loading = telegram_client.send_message_returning_id(
+            chat_id, "⏳ <i>Memeriksa batas kirim &amp; resi belum tercetak...</i>", reply_to_message_id=message_id, parse_mode="HTML"
+        )
+        dl_text = sheets_manager.get_deadline_and_unprinted_summary(compact=False)
+        dl_markup = {
+            "inline_keyboard": [
+                [{"text": "⚡ Gabung & Cetak Belum Tercetak", "callback_data": "cb_merge_unprinted_compact"}],
+                [{"text": "🔄 Refresh Deadline", "callback_data": "btn_deadline"}]
+            ]
+        }
+        telegram_client.send_or_edit_message(
+            chat_id, dl_text, reply_to_message_id=message_id, loading_msg_id=dl_loading, parse_mode="HTML", reply_markup=dl_markup
+        )
+        return True, "deadline_alert_sent", {}
+
+    if clean_text.startswith(("/cari_resi", "/lacak_resi", "cari resi ")):
+        q_resi = re.sub(r"^(?:/cari_resi|/lacak_resi|cari resi)\b", "", pesan_seller, flags=re.IGNORECASE).strip()
+        if not q_resi:
+            telegram_client.send_message(
+                chat_id,
+                "🔍 Gunakan format: <code>/cari_resi [Nomor Resi / Nama Penerima / Produk]</code>\n"
+                "Contoh: <code>/cari_resi SPXID0635</code> atau <code>/cari_resi Gibran</code>",
+                reply_to_message_id=message_id,
+                parse_mode="HTML"
+            )
+            return False, "cari_resi_empty", {}
+
+        cari_loading = telegram_client.send_message_returning_id(
+            chat_id, f"⏳ <i>Mencari resi '{q_resi}' di database...</i>", reply_to_message_id=message_id, parse_mode="HTML"
+        )
+        matches = sheets_manager.search_resi_records(q_resi, limit=5)
+        if not matches:
+            telegram_client.send_or_edit_message(
+                chat_id,
+                f"🔍 Tidak ditemukan resi atau pengiriman yang cocok dengan kata kunci: <code>{q_resi}</code>.",
+                reply_to_message_id=message_id,
+                loading_msg_id=cari_loading,
+                parse_mode="HTML"
+            )
+            return False, "cari_resi_not_found", {}
+
+        res_lines = [
+            f"🔍 <b>HASIL PENCARIAN RESI (<code>{q_resi}</code>):</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━"
+        ]
+        print_buttons = []
+        for idx, m_it in enumerate(matches, 1):
+            r_num = m_it.get("no_resi") or "-"
+            st = m_it.get("status_cetak", "-")
+            st_icon = "✅ Sudah Cetak" if st == "TERCETAK" else ("⏳ Belum Cetak" if st == "BELUM" else "📋 Riwayat")
+            res_lines.append(
+                f"<b>{idx}. <code>{r_num}</code></b> | {m_it.get('kurir') or m_it.get('layanan', '-')}\n"
+                f"   📦 {m_it.get('items_summary') or '-'}\n"
+                f"   📁 {m_it.get('file_name') or '-'} | 👤 {m_it.get('pengirim') or '-'}\n"
+                f"   🕒 {m_it.get('timestamp') or m_it.get('tanggal') or '-'} | {st_icon}"
+            )
+            if m_it.get("queue_id"):
+                print_buttons.append([{
+                    "text": f"🖨️ Cetak Ulang 100x150mm ({r_num[:18]})",
+                    "callback_data": f"cb_p150_{m_it['queue_id']}"
+                }])
+
+        telegram_client.send_or_edit_message(
+            chat_id,
+            "\n".join(res_lines),
+            reply_to_message_id=message_id,
+            loading_msg_id=cari_loading,
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": print_buttons} if print_buttons else None
+        )
+        return True, "cari_resi_found", {"count": len(matches)}
+
+    # -------------------------------------------------------------------------
+    # FITUR SCAN / INPUT RESI RETUR & BATAL (/retur)
+    # -------------------------------------------------------------------------
+    first_line_clean = clean_text.splitlines()[0].strip() if clean_text else ""
+    raw_caption = (message.get("caption") or "").strip()
+    caption_first_line = raw_caption.lower().splitlines()[0].strip() if raw_caption else ""
+    if first_line_clean.startswith(("/retur", "/batal", "retur ", "retur")) or caption_first_line.startswith(("/retur", "/batal", "retur ", "retur")):
+        return handle_retur_request(
+            chat_id=chat_id,
+            chat_type=chat_type,
+            message_id=message_id,
+            user_name=user_name,
+            pesan_seller=pesan_seller,
+            media_bytes=media_bytes,
+            media_mime_type=media_mime_type,
+            media_meta=media_meta,
+            loading_msg_id=loading_msg_id,
+            raw_caption=raw_caption
+        )
+
     if clean_text in ["/gabung_resi", "/cetak_resi", "/gabung", "gabung resi", "cetak resi", "gabung pdf", "print resi"] or clean_text.startswith(("/gabung_resi", "/cetak_resi")):
         p_text, p_markup = get_print_queue_menu_markup(chat_type=chat_type)
         telegram_client.send_message(
@@ -5730,12 +6964,16 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             "• Ketik order: <i>'Kirim 1 Dephero dan 2 Habbafit'</i>\n"
             "• Ketik kemasan: <i>'Siapin 2 box G-MAX & 1 lusin Bio Binahong'</i>\n"
             "👉 <i>Stok otomatis dipotong &amp; dilindungi Anti-Duplicate Resi!</i>\n\n"
-            "🖨️ <b>2. Gabung Resi &amp; Rekap Packing:</b>\n"
+            "🖨️ <b>2. Gabung Resi, Rekap &amp; Lacak:</b>\n"
             "• <code>/gabung_resi</code> (Gabung resi jadi 1 file PDF 100x150mm siap thermal print!)\n"
-            "• <code>/rekap_paket</code> (Hitung ulang total pengiriman, ekspedisi &amp; barang keluar hari ini)\n\n"
-            "📊 <b>3. Pengecekan Sisa Stok:</b>\n"
+            "• <code>/rekap_paket</code> (Hitung ulang total pengiriman, ekspedisi &amp; barang keluar hari ini)\n"
+            "• <code>/cari_resi [No.Resi/Nama]</code> (Cari &amp; cetak ulang resi lama)\n"
+            "• <code>/deadline</code> (Cek resi belum cetak &amp; mendekati batas kirim)\n"
+            "• <code>/retur [No.Resi / Foto-PDF]</code> (Catat paket retur Layak Jual / Rusak)\n\n"
+            "📊 <b>3. Pengecekan Sisa Stok &amp; Multi-Gudang:</b>\n"
             "• <code>/stok</code> (Cek seluruh sisa stok barang gudang)\n"
             "• <code>/stok [Nama / SKU]</code> (Cek sisa stok produk tertentu, misal: <code>/stok dephero</code>)\n"
+            "• <code>/gudang</code> (Cek stok per gudang / cabang)\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "💡 <i>Terhubung langsung ke Google Sheets secara real-time.</i>"
         )
@@ -5782,13 +7020,15 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
     if matched_sku:
         qty_keluar = extract_qty_from_text(pesan_seller, matched_sku)
         nama_standar = sheets_manager.get_nama_standar_by_sku(matched_sku)
+        wh_name = get_group_warehouse(chat_id) if chat_type in ["group", "supergroup"] else "PUSAT"
         current_qty, new_qty, is_stok_kurang, _ = sheets_manager.update_or_create_stok(
-            matched_sku, qty_keluar, action="KELUAR"
+            matched_sku, qty_keluar, action="KELUAR", warehouse=wh_name
         )
 
         layanan, kurir = detect_shipping_service(pesan_seller)
         badge = format_shipping_badge(layanan, kurir)
         kurir_tag = f" | Kurir: {kurir}" if kurir else ""
+        wh_tag = f" [Gudang: {wh_name}]" if wh_name != "PUSAT" else ""
 
         sheets_manager.record_mutasi(
             tipe="KELUAR",
@@ -5797,14 +7037,16 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             qty=qty_keluar,
             sisa_stok=new_qty,
             pengirim=user_name,
-            keterangan=f"[{layanan}]{kurir_tag} Order: {pesan_seller[:80]}"
+            keterangan=f"[{layanan}]{kurir_tag}{wh_tag} Order: {pesan_seller[:80]}"
         )
 
+        min_stok = sheets_manager.get_min_stok(matched_sku)
         warning_stok = ""
         if is_stok_kurang:
             warning_stok = "\n⚠️ <b>PERINGATAN: Stok sebelumnya tidak mencukupi permintaan order ini!</b>"
-        elif new_qty < 10:
-            warning_stok = f"\n⚠️ <i>Perhatian: Sisa stok menipis (&lt; 10 pcs). Segera restok!</i>"
+        elif new_qty < min_stok:
+            warning_stok = f"\n⚠️ <i>Perhatian: Sisa stok di bawah Min. Stok (&lt; {min_stok} pcs). Segera restok!</i>"
+        notify_low_stock_alert(matched_sku, nama_standar, current_qty, new_qty, min_stok, warehouse=wh_name)
 
         lines = [
             "📦 <b>BARANG KELUAR (VIA KAMUS ALIAS):</b>",
@@ -5818,7 +7060,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             f"🏷️ <b>SKU:</b> <code>[{matched_sku}]</code>",
             f"📦 <b>Barang:</b> {nama_standar}",
             f"🔻 <b>Qty Keluar:</b> -{qty_keluar} pcs",
-            f"📊 <b>Sisa Stok:</b> {new_qty} pcs{warning_stok}",
+            f"📊 <b>Sisa Stok{' (' + wh_name + ')' if wh_name != 'PUSAT' else ''}:</b> {new_qty} pcs{warning_stok}",
             "━━━━━━━━━━━━━━━━━━━━━━",
             "<i>Tercatat di Riwayat Mutasi.</i>"
         ])
@@ -5981,15 +7223,17 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             qty_pcs = corrected_qty
 
         nama_resmi = sheets_manager.get_nama_standar_by_sku(kode_sku) or nama_standar
+        wh_name = get_group_warehouse(chat_id) if chat_type in ["group", "supergroup"] else "PUSAT"
         current_qty, new_qty, is_stok_kurang, _ = sheets_manager.update_or_create_stok(
-            kode_sku, qty_pcs, action="KELUAR"
+            kode_sku, qty_pcs, action="KELUAR", warehouse=wh_name
         )
 
         kurir_tag = f" | Kurir: {final_kurir}" if final_kurir else ""
+        wh_tag = f" [Gudang: {wh_name}]" if wh_name != "PUSAT" else ""
         if final_no_resi:
-            ket = f"[{final_layanan}]{kurir_tag} Resi: [{final_no_resi}] | {nama_asli_seller}"
+            ket = f"[{final_layanan}]{kurir_tag}{wh_tag} Resi: [{final_no_resi}] | {nama_asli_seller}"
         else:
-            ket = f"[{final_layanan}]{kurir_tag} Order: {nama_asli_seller}"
+            ket = f"[{final_layanan}]{kurir_tag}{wh_tag} Order: {nama_asli_seller}"
 
         sheets_manager.record_mutasi(
             tipe="KELUAR",
@@ -6000,6 +7244,9 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             pengirim=user_name,
             keterangan=ket
         )
+
+        min_stok_sku = sheets_manager.get_min_stok(kode_sku)
+        notify_low_stock_alert(kode_sku, nama_resmi, current_qty, new_qty, min_stok_sku, warehouse=wh_name)
 
         try:
             if nama_asli_seller and len(nama_asli_seller) < 150:
@@ -6012,6 +7259,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             "nama": nama_resmi,
             "qty": qty_pcs,
             "sisa": new_qty,
+            "min_stok": min_stok_sku,
             "is_kurang": is_stok_kurang,
             "satuan_asli": satuan_asli,
             "nama_asli": nama_asli_seller
@@ -6056,8 +7304,16 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         lines.append(badge.strip())
         lines.append("──────────────────────")
 
+    final_batas_kirim = extract_batas_kirim_from_text(pesan_seller) or (ai_result.get("batas_kirim") or "").strip()
+    if final_batas_kirim and not re.match(r"^\d{4}-\d{2}-\d{2}$", final_batas_kirim):
+        final_batas_kirim = extract_batas_kirim_from_text(final_batas_kirim)
+
     if final_no_resi:
         lines.append(f"📋 <b>No. Resi:</b> <code>{final_no_resi}</code>")
+    if final_batas_kirim:
+        today_wita = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        bk_note = " 🚨 <i>(DEADLINE HARI INI / LEWAT!)</i>" if final_batas_kirim <= today_wita else ""
+        lines.append(f"⏰ <b>Batas Kirim:</b> <code>{final_batas_kirim}</code>{bk_note}")
     if media_meta.get("file_name"):
         lines.append(f"📁 <b>File:</b> <code>{media_meta['file_name']}</code>")
     if media_meta.get("is_pdf") and media_meta.get("page_count", 1) > 1:
@@ -6067,6 +7323,7 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
 
     if len(processed_items) == 1:
         p = processed_items[0]
+        min_s = p.get("min_stok", sheets_manager.DEFAULT_MIN_STOK)
         satuan_info = f" <i>({p['satuan_asli']})</i>" if p.get('satuan_asli') and p.get('satuan_asli') != 'pcs' else ''
         lines.append(f"🏷️ <b>SKU:</b> <code>[{p['sku']}]</code>")
         lines.append(f"📦 <b>Barang:</b> {p['nama']}")
@@ -6074,18 +7331,19 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
         lines.append(f"📊 <b>Sisa Stok:</b> {p['sisa']} pcs")
         if p["is_kurang"]:
             lines.append("⚠️ <b>PERINGATAN: Stok sebelumnya tidak mencukupi permintaan order ini!</b>")
-        elif p["sisa"] < 10:
-            lines.append("⚠️ <i>Perhatian: Sisa stok menipis (&lt; 10 pcs). Segera restok!</i>")
+        elif p["sisa"] < min_s:
+            lines.append(f"⚠️ <i>Perhatian: Sisa stok menipis (&lt; Min. {min_s} pcs). Segera restok!</i>")
     else:
         lines.append(f"📦 <b>Daftar Barang Keluar ({len(processed_items)} Produk):</b>")
         for idx, p in enumerate(processed_items, 1):
+            min_s = p.get("min_stok", sheets_manager.DEFAULT_MIN_STOK)
             satuan_info = f" ({p['satuan_asli']})" if p.get('satuan_asli') and p.get('satuan_asli') != 'pcs' else ''
             lines.append(f"{idx}. <b>[{p['sku']}]</b> {p['nama']}")
             lines.append(f"   🔻 -{p['qty']} pcs{satuan_info} | Sisa: <b>{p['sisa']} pcs</b>")
             if p["is_kurang"]:
                 lines.append("   ⚠️ <i>(Stok tidak mencukupi!)</i>")
-            elif p["sisa"] < 10:
-                lines.append("   ⚠️ <i>(Sisa stok menipis &lt; 10 pcs)</i>")
+            elif p["sisa"] < min_s:
+                lines.append(f"   ⚠️ <i>(Sisa stok menipis &lt; Min. {min_s} pcs)</i>")
 
     if unknown_items:
         lines.append(f"\n⚠️ <i>Ada {len(unknown_items)} item tidak dikenali di Master: {', '.join(unknown_items)}</i>")
@@ -6120,7 +7378,8 @@ def handle_incoming_message(message: dict) -> Tuple[bool, str, dict]:
             halaman_label=ai_label_page,
             queue_id=queue_id,
             orig_msg_id=message_id,
-            bot_msg_id=bot_msg_id
+            bot_msg_id=bot_msg_id,
+            batas_kirim=final_batas_kirim
         )
 
     return True, "multi_item_outflow", {"items": processed_items, "no_resi": final_no_resi, "queue_id": queue_id}
@@ -6268,6 +7527,100 @@ def api_leaderboard():
         return jsonify(data), 200
     except Exception as e:
         logger.error(f"Error api_leaderboard: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/set_min_stok", methods=["POST"])
+def api_set_min_stok():
+    """API JSON mengatur ambang batas Min_Stok per SKU."""
+    try:
+        data = request.get_json(force=True) or {}
+        sku = sheets_manager.resolve_sku_input(data.get("sku", ""))
+        min_stok = int(data.get("min_stok", 0))
+        if not sku or min_stok <= 0:
+            return jsonify({"status": "error", "message": "SKU atau min_stok tidak valid."}), 400
+        ok, nama, val = sheets_manager.set_min_stok(sku, min_stok)
+        if not ok:
+            return jsonify({"status": "error", "message": f"SKU {sku} tidak ditemukan."}), 404
+        return jsonify({"status": "ok", "sku": sku, "nama": nama, "min_stok": val}), 200
+    except Exception as e:
+        logger.error(f"Error api_set_min_stok: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/warehouses", methods=["GET"])
+def api_warehouses():
+    """API JSON mengambil stok per gudang/cabang."""
+    try:
+        wh_map = sheets_manager.get_warehouse_stock_map()
+        return jsonify({"status": "ok", "warehouses": wh_map}), 200
+    except Exception as e:
+        logger.error(f"Error api_warehouses: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/transfer_stok", methods=["POST"])
+def api_transfer_stok():
+    """API JSON transfer stok antar gudang/cabang."""
+    try:
+        data = request.get_json(force=True) or {}
+        sku = sheets_manager.resolve_sku_input(data.get("sku", ""))
+        qty = int(data.get("qty", 0))
+        src = data.get("src", "PUSAT")
+        dst = data.get("dst", "")
+        alasan = data.get("alasan", "")
+        admin = data.get("admin", "Admin Web Panel")
+        if not sku or not dst or qty <= 0:
+            return jsonify({"status": "error", "message": "Parameter transfer tidak lengkap."}), 400
+        ok, msg, info = sheets_manager.transfer_stok_between_warehouses(sku, qty, src, dst, alasan=alasan, admin_name=admin)
+        return jsonify({"status": "ok" if ok else "error", "message": msg, "data": info}), (200 if ok else 400)
+    except Exception as e:
+        logger.error(f"Error api_transfer_stok: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/cari_resi", methods=["GET"])
+def api_cari_resi():
+    """API JSON pencarian resi berdasarkan nomor resi / nama / produk."""
+    try:
+        q = (request.args.get("q") or "").strip()
+        if not q:
+            return jsonify({"status": "error", "message": "Query q wajib diisi."}), 400
+        matches = sheets_manager.search_resi_records(q, limit=10)
+        return jsonify({"status": "ok", "count": len(matches), "results": matches}), 200
+    except Exception as e:
+        logger.error(f"Error api_cari_resi: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/retur", methods=["POST"])
+def api_retur():
+    """API JSON pencatatan retur/batal paket (LAYAK atau RUSAK)."""
+    try:
+        data = request.get_json(force=True) or {}
+        no_resi = (data.get("no_resi") or "").strip()
+        kondisi = (data.get("kondisi") or "LAYAK").strip().upper()
+        alasan = (data.get("alasan") or "").strip()
+        pengirim = (data.get("pengirim") or "Admin Web Panel").strip()
+        wh = data.get("warehouse", "PUSAT")
+        items = data.get("items") or (sheets_manager.lookup_resi_items_for_return(no_resi) if no_resi else [])
+        ok, msg, proc = sheets_manager.process_resi_return(
+            no_resi=no_resi, items=items, kondisi=kondisi, alasan=alasan, pengirim=pengirim, warehouse=wh
+        )
+        return jsonify({"status": "ok" if ok else "error", "message": msg, "items": proc}), (200 if ok else 400)
+    except Exception as e:
+        logger.error(f"Error api_retur: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/deadline", methods=["GET"])
+def api_deadline():
+    """API JSON memeriksa peringatan batas kirim & resi belum tercetak."""
+    try:
+        summary = sheets_manager.get_deadline_and_unprinted_summary(compact=False)
+        return jsonify({"status": "ok", "summary": summary}), 200
+    except Exception as e:
+        logger.error(f"Error api_deadline: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
